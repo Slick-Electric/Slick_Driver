@@ -1,25 +1,56 @@
 {
   "expo": {
-    "name": "jbd-bms-app",
-    "slug": "jbd-bms-app",
+    "name": "Slick Driver",
+    "slug": "slick-driver",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "bundleIdentifier": "com.iot.jbdbmsapp",
+      "infoPlist": {
+        "NSBluetoothAlwaysUsageDescription": "Connects via Bluetooth Low Energy to read telemetry and control MOSFETs on your JBD Smart BMS battery.",
+        "NSBluetoothPeripheralUsageDescription": "Communicates with nearby JBD Smart BMS battery packs over BLE.",
+        "NSCameraUsageDescription": "Scans the QR code sticker on your JBD battery pack to auto-fill its Bluetooth MAC address."
+      }
     },
     "android": {
+      "package": "com.iot.jbdbmsapp",
       "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
-        "foregroundImage": "./assets/android-icon-foreground.png",
-        "backgroundImage": "./assets/android-icon-background.png",
-        "monochromeImage": "./assets/android-icon-monochrome.png"
+        "backgroundColor": "#0B0C0E",
+        "foregroundImage": "./assets/android-icon-foreground.png"
       },
+      "permissions": [
+        "android.permission.BLUETOOTH",
+        "android.permission.BLUETOOTH_ADMIN",
+        "android.permission.BLUETOOTH_SCAN",
+        "android.permission.BLUETOOTH_CONNECT",
+        "android.permission.ACCESS_FINE_LOCATION",
+        "android.permission.CAMERA"
+      ],
       "predictiveBackGestureEnabled": false
     },
     "web": {
       "favicon": "./assets/favicon.png"
-    }
+    },
+    "plugins": [
+      [
+        "react-native-ble-plx",
+        {
+          "isBackgroundEnabled": false,
+          "modes": [
+            "central"
+          ],
+          "bluetoothAlwaysPermission": "Allow Slick Driver to connect to your battery via Bluetooth Low Energy."
+        }
+      ],
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Allow Slick Driver to scan the battery QR code sticker."
+        }
+      ]
+    ]
   }
 }
