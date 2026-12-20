@@ -286,7 +286,7 @@ export function decodeProductionDate(packed: number): string {
   return `${year}-${mm}-${dd}`;
 }
 
-// Fixed full-charge vehicle range in Economy mode (100% = 95 km)
+// Mixed 1st/2nd/3rd mode full-charge baseline (100% = 95 km average across modes)
 export const FULL_CHARGE_RANGE_KM = 95;
 
 export type RideModeKey = 'economy' | 'ride' | 'sports';
@@ -299,16 +299,17 @@ export interface RideModeSpec {
 }
 
 export const RIDE_MODES: readonly RideModeSpec[] = [
-  { key: 'economy', label: 'Economy', topSpeedKmh: 25, fullRangeKm: 95 },
-  { key: 'ride', label: 'Ride', topSpeedKmh: 37, fullRangeKm: 80 },
-  { key: 'sports', label: 'Sports', topSpeedKmh: 42, fullRangeKm: 72 },
+  { key: 'economy', label: 'Economy', topSpeedKmh: 25, fullRangeKm: 110 },
+  { key: 'ride', label: 'Ride', topSpeedKmh: 37, fullRangeKm: 95 },
+  { key: 'sports', label: 'Sports', topSpeedKmh: 42, fullRangeKm: 80 },
 ];
 
 /**
  * Computes remaining vehicle range (km) from battery SOC % and ride mode.
- * - Economy (25 km/h): 95 km at 100%
- * - Ride (37 km/h):    80 km at 100%
- * - Sports (42 km/h):  72 km at 100%
+ * Calibrated from mixed 1st/2nd/3rd mode real-world testing = 95 km at 100%:
+ * - 1st Mode / Economy (25 km/h): 110 km at 100%
+ * - 2nd Mode / Ride (37 km/h):     95 km at 100%
+ * - 3rd Mode / Sports (42 km/h):   80 km at 100%
  */
 export function calculateEstimatedRangeKm(
   socPercent: number,

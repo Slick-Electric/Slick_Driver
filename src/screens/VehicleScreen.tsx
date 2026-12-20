@@ -1,13 +1,15 @@
 import { Ionicons } from '@expo/vector-icons';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Animated,
+  AppState,
   Easing,
   Image,
   Modal,
   PanResponder,
   Platform,
+  RefreshControl,
   ScrollView,
   StyleSheet,
   Text,
@@ -27,6 +29,7 @@ import Svg, {
   Stop,
 } from 'react-native-svg';
 import { LivePointMap } from '../components/LivePointMap';
+import { ZoneMapView } from '../components/ZoneMapView';
 import {
   calculateModeRangeKm,
   FULL_CHARGE_RANGE_KM,
@@ -37,16 +40,24 @@ import {
   AjjasTripStats,
   extractAjjasToken,
   getLocalDateKey,
-  loadAjjasTripStats,
   recordAjjasMovement,
   resetAjjasTrip,
   subscribeAjjasLiveLocation,
   syncAjjasOdometerBaseline,
 } from '../services/ajjasLocationService';
+import {
+  isPointInAssignedZones,
+  resolveDriverZoneAlerts,
+  submitDriverZoneAlert,
+} from '../services/zoneGeofenceService';
+import {
+  buildNextBillingCycle,
+  getRentBannerState,
+  refreshSubscriptionPenalty,
+} from '../services/subscriptionPenalty';
+import { DriverAvatar } from '../components/DriverAvatar';
 import { useBms } from '../store/BmsContext';
 
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const DEFAULT_USER_IMAGE = require('../../assets/user-profile.jpg');
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const SLICK_BRAND_LOGO = require('../../assets/slick-brand-logo.png');
 // 36 real 10°-step transparent cutouts from the Slick scooter 360° turntable sheet
@@ -147,6 +158,26 @@ export const VehicleScreen: React.FC<VehicleScreenProps> = ({
   const [showGpsOdoOnly, setShowGpsOdoOnly] = useState(false);
   const [sosOpen, setSosOpen] = useState(false);
   const [reminderModalOpen, setReminderModalOpen] = useState(false);
+  const [zoneModalOpen, setZoneModalOpen] = useState(false);
+  const [zoneAlertModalOpen, setZoneAlertModalOpen] = useState(false);
+  const [zoneAlertTime, setZoneAlertTime] = useState<string | null>(null);
+  const zoneAlertCooldownRef = useRef<number>(0);
+  const wasOutOfZoneRef = useRef<boolean>(false);
+  const [refreshingSync, setRefreshingSync] = useState(false);
+  const assignedZones =
+    settings.syncedDriver?.assignedZones &&
+    settings.syncedDriver.assignedZones.length > 0
+      ? settings.syncedDriver.assignedZones
+      : settings.syncedDriver?.assignedZone
+        ? [settings.syncedDriver.assignedZone]
+        : [];
+  const assignedZonePins = Array.from(
+    new Set(assignedZones.flatMap((z) => z.pincodes || []))
+  );
+  const assignedZoneCities = Array.from(
+    new Set(assignedZones.map((z) => z.city).filter(Boolean))
+  );
+  const hasAssignedZones = assignedZones.length > 0;
   const [reminderTargetPct, setReminderTargetPct] = useState<80 | 90 | 100>(100);
   const [reminderSavedTime, setReminderSavedTime] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(Date.now());
@@ -224,6 +255,23 @@ export const VehicleScreen: React.FC<VehicleScreenProps> = ({
     return () => clearInterval(timer);
   }, []);
 
+  const activeSub = refreshSubscriptionPenalty(
+    settings.syncedDriver?.subscription || null,
+    new Date(nowMs)
+  );
+  const nowDate = new Date(nowMs);
+  const todayStr = getLocalDateKey(nowMs);
+  const hasCycleEnded = Boolean(
+    activeSub && activeSub.cycleEndDate && todayStr > activeSub.cycleEndDate
+  );
+  const displaySub =
+    activeSub &&
+    (activeSub.paymentStatus === 'Paid' || activeSub.paymentStatus === 'Waived') &&
+    hasCycleEnded
+      ? buildNextBillingCycle(activeSub, nowDate)
+      : activeSub;
+  const rentBanner = getRentBannerState(displaySub, nowDate);
+
   const driverMapRaw = (settings.syncedDriver?.liveMapUrl || '').trim();
   const isAjjasTokenOnly = /^[a-f0-9]{24,64}$/i.test(driverMapRaw);
   const isAjjasMapUrl =
@@ -237,12 +285,88 @@ export const VehicleScreen: React.FC<VehicleScreenProps> = ({
   const liveLat = ajjasPing?.lat ?? (Number.isFinite(staticLat) ? staticLat : null);
   const liveLng = ajjasPing?.lng ?? (Number.isFinite(staticLng) ? staticLng : null);
 
+  const geofenceStatus = useMemo(
+    () => isPointInAssignedZones(liveLat, liveLng, assignedZones),
+    [liveLat, liveLng, assignedZones]
+  );
+  const isOutOfZone = geofenceStatus.checked && !geofenceStatus.inside;
+
+  useEffect(() => {
+    if (isOutOfZone && liveLat !== null && liveLng !== null) {
+      if (!wasOutOfZoneRef.current) {
+        wasOutOfZoneRef.current = true;
+        setZoneAlertTime(new Date().toISOString());
+        setZoneAlertModalOpen(true);
+      }
+      const now = Date.now();
+      if (now - zoneAlertCooldownRef.current > 3 * 60 * 1000) {
+        zoneAlertCooldownRef.current = now;
+        void submitDriverZoneAlert(
+          {
+            driverId: settings.syncedDriver?.driverUuid,
+            slickDriverId: settings.syncedDriver?.driverId,
+            driverName: settings.ownerName || 'Slick Driver',
+            driverPhone: settings.ownerPhone || '',
+            vehicleRegNo:
+              settings.syncedDriver?.assignedVehicle?.registrationNumber || '',
+            zoneNames: geofenceStatus.zoneNames,
+            pincodes: geofenceStatus.pincodes,
+            lat: liveLat,
+            lng: liveLng,
+            message:
+              'Driver crossed outside assigned operating zone. Vehicle will turn off and penalty will apply.',
+            triggeredAt: new Date().toISOString(),
+          },
+          settings.adminSyncUrl
+        );
+      }
+    } else if (geofenceStatus.checked && geofenceStatus.inside) {
+      if (wasOutOfZoneRef.current) {
+        wasOutOfZoneRef.current = false;
+        setZoneAlertModalOpen(false);
+        setZoneAlertTime(null);
+        void resolveDriverZoneAlerts(
+          {
+            driverId: settings.syncedDriver?.driverUuid,
+            driverPhone: settings.ownerPhone || '',
+          },
+          settings.adminSyncUrl
+        );
+      }
+    }
+  }, [
+    isOutOfZone,
+    geofenceStatus.checked,
+    geofenceStatus.inside,
+    geofenceStatus.zoneNames,
+    geofenceStatus.pincodes,
+    liveLat,
+    liveLng,
+    settings.syncedDriver,
+    settings.ownerName,
+    settings.ownerPhone,
+    settings.adminSyncUrl,
+  ]);
+
   useEffect(() => {
     void syncDriverFromAdmin();
+    const timer = setInterval(() => {
+      void syncDriverFromAdmin();
+    }, 30000);
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        void syncDriverFromAdmin();
+      }
+    });
+    return () => {
+      clearInterval(timer);
+      sub.remove();
+    };
   }, [syncDriverFromAdmin]);
 
-  const syncedVehId = settings.syncedDriver?.assignedVehicle?.id;
-  const syncedAdminOdoKm = settings.syncedDriver?.assignedVehicle?.currentOdometerKm;
+  const assignedVehicle = settings.syncedDriver?.assignedVehicle || null;
+  const syncedVehId = assignedVehicle?.id;
+  const syncedAdminOdoKm = assignedVehicle?.currentOdometerKm;
 
   useEffect(() => {
     let active = true;
@@ -256,10 +380,6 @@ export const VehicleScreen: React.FC<VehicleScreenProps> = ({
 
   useEffect(() => {
     let active = true;
-    void loadAjjasTripStats().then((saved) => {
-      if (active) setTripStats(saved);
-    });
-
     setAjjasPing(null);
     setMapError(null);
 
@@ -483,14 +603,9 @@ export const VehicleScreen: React.FC<VehicleScreenProps> = ({
             activeOpacity={0.8}
             accessibilityLabel="Open user profile"
           >
-            <Image
-              source={
-                settings.ownerImageUri
-                  ? { uri: settings.ownerImageUri }
-                  : DEFAULT_USER_IMAGE
-              }
+            <DriverAvatar
+              uri={settings.ownerImageUri}
               style={styles.avatarPhoto}
-              resizeMode="cover"
             />
           </TouchableOpacity>
         </View>
@@ -547,6 +662,17 @@ export const VehicleScreen: React.FC<VehicleScreenProps> = ({
         style={styles.screen}
         contentContainerStyle={styles.content}
         showsVerticalScrollIndicator={false}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshingSync}
+            onRefresh={() => {
+              setRefreshingSync(true);
+              void syncDriverFromAdmin().finally(() => {
+                setRefreshingSync(false);
+              });
+            }}
+          />
+        }
       >
 
       {/* Dual KPIs Row: Battery Percentage + Estimated Kilometer Range */}
@@ -806,7 +932,9 @@ export const VehicleScreen: React.FC<VehicleScreenProps> = ({
             <View
               style={{
                 width: '100%',
-                height: 258,
+                height: 284,
+                marginBottom: 6,
+                zIndex: 2,
                 alignItems: 'center',
                 justifyContent: 'center',
               }}
@@ -931,6 +1059,125 @@ export const VehicleScreen: React.FC<VehicleScreenProps> = ({
 
             return (
               <>
+                {isOutOfZone && (
+                  <TouchableOpacity
+                    activeOpacity={0.9}
+                    onPress={() => setZoneModalOpen(true)}
+                    style={styles.zoneOutBanner}
+                  >
+                    <View style={styles.zoneOutIconBox}>
+                      <Ionicons name="alert-circle" size={20} color="#DC2626" />
+                    </View>
+                    <View style={styles.satRentCopy}>
+                      <Text style={styles.zoneOutTitle}>
+                        Alert: Out of Operating Zone!
+                      </Text>
+                      <Text style={styles.zoneOutSub}>
+                        You are crossing outside your zone. Your vehicle will turn off and a penalty will apply.
+                      </Text>
+                      {zoneAlertTime ? (
+                        <Text style={styles.zoneOutTime}>
+                          Detected:{' '}
+                          {new Date(zoneAlertTime).toLocaleString('en-IN', {
+                            day: '2-digit',
+                            month: 'short',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                        </Text>
+                      ) : null}
+                    </View>
+                    <View style={styles.zoneOutCta}>
+                      <Text style={styles.zoneOutCtaText}>Zone Map</Text>
+                    </View>
+                  </TouchableOpacity>
+                )}
+
+                {rentBanner && (
+                  <TouchableOpacity
+                    activeOpacity={0.88}
+                    onPress={onGoToWallet}
+                    style={[
+                      styles.satRentBanner,
+                      rentBanner.kind === 'overdue'
+                        ? {
+                            backgroundColor: isDark ? '#2B1111' : '#FEE2E2',
+                            borderColor: isDark ? '#DC2626' : '#EF4444',
+                          }
+                        : {
+                            backgroundColor: isDark ? '#2B1F09' : '#FEF3C7',
+                            borderColor: isDark ? '#B45309' : '#F59E0B',
+                          },
+                    ]}
+                  >
+                    <View
+                      style={[
+                        styles.satRentIconBox,
+                        rentBanner.kind === 'overdue'
+                          ? { backgroundColor: isDark ? '#450A0A' : '#FECACA' }
+                          : { backgroundColor: isDark ? '#451A03' : '#FDE68A' },
+                      ]}
+                    >
+                      <Ionicons
+                        name={
+                          rentBanner.kind === 'overdue'
+                            ? 'alert-circle-outline'
+                            : 'warning-outline'
+                        }
+                        size={18}
+                        color={
+                          rentBanner.kind === 'overdue'
+                            ? isDark
+                              ? '#FCA5A5'
+                              : '#DC2626'
+                            : isDark
+                              ? '#FBBF24'
+                              : '#B45309'
+                        }
+                      />
+                    </View>
+                    <View style={styles.satRentCopy}>
+                      <Text
+                        style={[
+                          styles.satRentTitle,
+                          {
+                            color:
+                              rentBanner.kind === 'overdue'
+                                ? isDark
+                                  ? '#FECACA'
+                                  : '#991B1B'
+                                : isDark
+                                  ? '#FDE68A'
+                                  : '#92400E',
+                          },
+                        ]}
+                      >
+                        {rentBanner.title}
+                      </Text>
+                      <Text
+                        style={[
+                          styles.satRentSub,
+                          {
+                            color:
+                              rentBanner.kind === 'overdue'
+                                ? isDark
+                                  ? '#FCA5A5'
+                                  : '#B91C1C'
+                                : isDark
+                                  ? '#FCD34D'
+                                  : '#B45309',
+                          },
+                        ]}
+                      >
+                        {rentBanner.subtitle}
+                      </Text>
+                    </View>
+                    <View style={styles.satRentCta}>
+                      <Text style={styles.satRentCtaText}>Pay Now</Text>
+                    </View>
+                  </TouchableOpacity>
+                )}
+
                 {/* ROW 1 (1 Card): Actual Daily GPS Distance & Odometer Breakdown */}
                 <View style={[styles.bentoHeroCard, { backgroundColor: cardBg }]}>
                   <View style={styles.bentoHeroHeader}>
@@ -1015,7 +1262,9 @@ export const VehicleScreen: React.FC<VehicleScreenProps> = ({
                         +{activeKm.toFixed(1)} km
                       </Text>
                       <Text style={[styles.legendText, { color: theme.textSecondary }]}>
-                        Initial ODO: {adminBaseOdoKm.toLocaleString('en-IN')} km
+                        {assignedVehicle
+                          ? `${assignedVehicle.registrationNumber} Base: ${adminBaseOdoKm.toLocaleString('en-IN')} km`
+                          : 'No vehicle assigned'}
                       </Text>
                       {tripView !== 'today' ? (
                         <View style={styles.donutActionRow}>
@@ -1067,29 +1316,41 @@ export const VehicleScreen: React.FC<VehicleScreenProps> = ({
 
                   <TouchableOpacity
                     activeOpacity={0.85}
-                    onPress={() => setShowGpsOdoOnly((prev) => !prev)}
+                    onPress={() => {
+                      if (assignedVehicle) {
+                        setShowGpsOdoOnly((prev) => !prev);
+                      } else {
+                        onGoToFleet('vehicle');
+                      }
+                    }}
                     style={[styles.bentoTwoCard, { backgroundColor: cardBg }]}
                   >
                     <View style={styles.bentoHeaderLine}>
                       <Text style={[styles.bentoCardLabel, { color: theme.textMuted }]}>
-                        {showGpsOdoOnly ? 'GPS Tracked' : 'Odometer'}
+                        {showGpsOdoOnly ? 'Kms Run' : 'Odometer'}
                       </Text>
-                      <Text style={[styles.bentoTag, { color: theme.textSecondary }]}>
-                        Tap
+                      <Text style={[styles.bentoTag, { color: '#65A30D' }]} numberOfLines={1}>
+                        {assignedVehicle
+                          ? assignedVehicle.registrationNumber
+                          : 'Unassigned'}
                       </Text>
                     </View>
                     <Text style={[styles.bentoBigVal, { color: theme.textPrimary }]}>
-                      {showGpsOdoOnly
-                        ? `+${tripStats.gpsOdoKm.toFixed(1)} km`
-                        : `${totalOdoKm.toFixed(1)} km`}
+                      {!assignedVehicle
+                        ? '-- km'
+                        : showGpsOdoOnly
+                          ? `+${tripStats.gpsOdoKm.toFixed(1)} km`
+                          : `${totalOdoKm.toFixed(1)} km`}
                     </Text>
                     <Text
                       style={[styles.bentoSubText, { color: theme.textSecondary }]}
                       numberOfLines={1}
                     >
-                      {showGpsOdoOnly
-                        ? `Today: +${tripStats.todayKm.toFixed(1)} km`
-                        : `Initial ${adminBaseOdoKm} km + GPS`}
+                      {!assignedVehicle
+                        ? 'Assign vehicle in Admin'
+                        : showGpsOdoOnly
+                          ? `Today: +${tripStats.todayKm.toFixed(1)} km`
+                          : `Base ${adminBaseOdoKm.toLocaleString('en-IN')} km + ${tripStats.gpsOdoKm.toFixed(1)} km run`}
                     </Text>
                   </TouchableOpacity>
                 </View>
@@ -1178,13 +1439,99 @@ export const VehicleScreen: React.FC<VehicleScreenProps> = ({
             );
           })()}
 
+          {/* Assigned Operating Zone Card (Above Current Location) */}
+          <TouchableOpacity
+            style={[
+              styles.zoneHomeCard,
+              {
+                backgroundColor: isOutOfZone
+                  ? '#FEF2F2'
+                  : isDark
+                    ? '#141619'
+                    : '#FFFFFF',
+              },
+            ]}
+            onPress={() => {
+              if (hasAssignedZones) {
+                setZoneModalOpen(true);
+              } else {
+                onGoToProfile();
+              }
+            }}
+            activeOpacity={0.85}
+          >
+            <View
+              style={[
+                styles.zoneHomeIcon,
+                {
+                  backgroundColor: hasAssignedZones
+                    ? '#C8F23A'
+                    : isDark
+                      ? '#1E293B'
+                      : '#F1F5F9',
+                },
+              ]}
+            >
+              <Ionicons
+                name="map"
+                size={17}
+                color={hasAssignedZones ? '#111827' : theme.textSecondary}
+              />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text
+                style={[styles.zoneHomeTitle, { color: theme.textPrimary }]}
+                numberOfLines={1}
+              >
+                {hasAssignedZones
+                  ? `${assignedZones.length > 1 ? 'Zones' : 'Zone'}: ${assignedZones.map((z) => z.name).join(', ')}`
+                  : 'Operating Zone'}
+              </Text>
+              <Text
+                style={[styles.zoneHomeSub, { color: theme.textSecondary }]}
+                numberOfLines={1}
+              >
+                {hasAssignedZones
+                  ? `PIN ${assignedZonePins.join(', ')}${assignedZoneCities.length > 0 ? ` • ${assignedZoneCities.join(', ')}` : ''}`
+                  : 'No zone assigned yet'}
+              </Text>
+            </View>
+            <View
+              style={[
+                styles.zoneHomePill,
+                {
+                  backgroundColor: isOutOfZone
+                    ? '#FEE2E2'
+                    : hasAssignedZones
+                      ? isDark
+                        ? '#1F2937'
+                        : '#F1F5F9'
+                      : 'transparent',
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.zoneHomeCta,
+                  { color: isOutOfZone ? '#DC2626' : theme.textPrimary },
+                ]}
+              >
+                {isOutOfZone ? 'OUT OF ZONE' : hasAssignedZones ? 'View Map' : 'Details'}
+              </Text>
+              <Ionicons
+                name="chevron-forward"
+                size={14}
+                color={theme.textSecondary}
+              />
+            </View>
+          </TouchableOpacity>
+
           {/* Clean Live Point Map Only — Kept Last at Bottom */}
           <View
             style={[
               styles.locationCardFull,
               {
                 backgroundColor: isDark ? '#141619' : '#F1F5F9',
-                borderColor: isDark ? '#1B1D20' : '#E2E8F0',
               },
             ]}
           >
@@ -1245,6 +1592,142 @@ export const VehicleScreen: React.FC<VehicleScreenProps> = ({
                 onPress={() => setSosOpen(false)}
               >
                 <Text style={[styles.modalCloseText, { color: '#111827' }]}>Close</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Assigned Zone Map Modal */}
+      <Modal
+        visible={zoneModalOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setZoneModalOpen(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View
+            style={[
+              styles.modalCard,
+              { backgroundColor: theme.card, borderColor: theme.border, borderWidth: 1 },
+            ]}
+          >
+            <View style={styles.reminderHeaderRow}>
+              <View style={styles.reminderIconCircle}>
+                <Ionicons name="map" size={18} color="#111827" />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text
+                  style={[
+                    styles.modalTitle,
+                    { color: theme.textPrimary, marginBottom: 2 },
+                  ]}
+                  numberOfLines={1}
+                >
+                  {hasAssignedZones
+                    ? assignedZones.map((z) => z.name).join(', ')
+                    : 'Operating Zone'}
+                </Text>
+                <Text style={[styles.locationSub, { color: theme.textSecondary }]} numberOfLines={1}>
+                  {hasAssignedZones
+                    ? `PIN ${assignedZonePins.join(', ')}${assignedZoneCities.length > 0 ? ` • ${assignedZoneCities.join(', ')}` : ''}`
+                    : 'Assigned area'}
+                </Text>
+              </View>
+            </View>
+
+            <View style={{ marginTop: 12 }}>
+              <ZoneMapView
+                zones={assignedZones}
+                liveLat={liveLat}
+                liveLng={liveLng}
+                isDark={isDark}
+                height={340}
+              />
+            </View>
+
+            <View style={styles.modalBtnRow}>
+              <TouchableOpacity
+                style={[styles.modalCloseBtn, { backgroundColor: '#C8F23A' }]}
+                onPress={() => setZoneModalOpen(false)}
+              >
+                <Text style={[styles.modalCloseText, { color: '#111827' }]}>
+                  Close
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Out-of-Zone Boundary Alert Modal */}
+      <Modal
+        visible={zoneAlertModalOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setZoneAlertModalOpen(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View
+            style={[
+              styles.modalCard,
+              {
+                backgroundColor: '#FFFFFF',
+                borderColor: '#FCA5A5',
+                borderWidth: 1.5,
+              },
+            ]}
+          >
+            <View style={styles.reminderHeaderRow}>
+              <View style={styles.zoneOutModalIcon}>
+                <Ionicons name="warning" size={22} color="#DC2626" />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.modalTitle, { color: '#991B1B', marginBottom: 2 }]}>
+                  Zone Crossing Alert!
+                </Text>
+                <Text style={[styles.locationSub, { color: '#B91C1C' }]}>
+                  {zoneAlertTime
+                    ? new Date(zoneAlertTime).toLocaleString('en-IN', {
+                        day: '2-digit',
+                        month: 'short',
+                        year: 'numeric',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })
+                    : 'Active Geofence Breach'}
+                </Text>
+              </View>
+            </View>
+
+            <View style={styles.zoneOutModalBox}>
+              <Text style={styles.zoneOutModalWarnText}>
+                You are crossing outside your allowed zone ({geofenceStatus.zoneNames.join(', ') || 'Assigned Zone'}).
+              </Text>
+              <Text style={styles.zoneOutModalPenaltyText}>
+                Your vehicle will turn off and a penalty will apply. Return inside your assigned PIN code zone immediately.
+              </Text>
+            </View>
+
+            <View style={styles.modalBtnRow}>
+              <TouchableOpacity
+                style={[styles.modalSecondaryBtn, { backgroundColor: '#F1F5F9' }]}
+                onPress={() => {
+                  setZoneAlertModalOpen(false);
+                  setZoneModalOpen(true);
+                }}
+              >
+                <Text style={[styles.modalSecondaryText, { color: '#0F172A' }]}>
+                  View Allowed Zone
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.modalCloseBtn, { backgroundColor: '#DC2626' }]}
+                onPress={() => setZoneAlertModalOpen(false)}
+              >
+                <Text style={[styles.modalCloseText, { color: '#FFFFFF' }]}>
+                  Acknowledge
+                </Text>
               </TouchableOpacity>
             </View>
           </View>
@@ -1383,6 +1866,46 @@ const styles = StyleSheet.create({
     paddingTop: 4,
     paddingBottom: 16,
   },
+  satRentBanner: {
+    width: '100%',
+    borderRadius: 16,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  satRentIconBox: {
+    width: 34,
+    height: 34,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  satRentCopy: {
+    flex: 1,
+    gap: 2,
+  },
+  satRentTitle: {
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  satRentSub: {
+    fontSize: 11.5,
+    fontWeight: '600',
+  },
+  satRentCta: {
+    backgroundColor: '#111827',
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+    borderRadius: 10,
+  },
+  satRentCtaText: {
+    color: '#C8F23A',
+    fontSize: 11.5,
+    fontWeight: '800',
+  },
   slickBrandRow: {
     alignItems: 'center',
     justifyContent: 'center',
@@ -1496,24 +2019,27 @@ const styles = StyleSheet.create({
     minHeight: 300,
     paddingHorizontal: 10,
     alignItems: 'center',
-    justifyContent: 'center',
+    justifyContent: 'flex-end',
     position: 'relative',
-    paddingBottom: 18,
+    paddingTop: 4,
+    paddingBottom: 6,
   },
   turntableSvg: {
     position: 'absolute',
     bottom: 6,
     left: 0,
     right: 0,
+    zIndex: 1,
   },
   normalScooterImg: {
     width: '100%',
-    height: 254,
+    height: 284,
     backgroundColor: 'transparent',
   },
   spinPillBtn: {
     position: 'absolute',
     bottom: 2,
+    zIndex: 5,
     backgroundColor: '#2B2E33',
     borderRadius: 12,
     paddingHorizontal: 10,
@@ -1821,8 +2347,43 @@ const styles = StyleSheet.create({
   },
   locationCardFull: {
     borderRadius: 18,
-    borderWidth: 1,
     overflow: 'hidden',
+  },
+  zoneHomeCard: {
+    borderRadius: 16,
+    paddingHorizontal: 13,
+    paddingVertical: 11,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 11,
+  },
+  zoneHomeIcon: {
+    width: 34,
+    height: 34,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  zoneHomeTitle: {
+    fontSize: 13.5,
+    fontWeight: '800',
+  },
+  zoneHomeSub: {
+    fontSize: 11.5,
+    fontWeight: '600',
+    marginTop: 1,
+  },
+  zoneHomePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    borderRadius: 999,
+  },
+  zoneHomeCta: {
+    fontSize: 11.5,
+    fontWeight: '700',
   },
   locationSub: {
     fontSize: 12,
@@ -1885,5 +2446,82 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
     fontWeight: '700',
     fontSize: 13,
+  },
+  zoneOutBanner: {
+    width: '100%',
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#FCA5A5',
+    backgroundColor: '#FEF2F2',
+    paddingHorizontal: 12,
+    paddingVertical: 11,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  zoneOutIconBox: {
+    width: 34,
+    height: 34,
+    borderRadius: 10,
+    backgroundColor: '#FEE2E2',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  zoneOutTitle: {
+    color: '#991B1B',
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  zoneOutSub: {
+    color: '#B91C1C',
+    fontSize: 11.5,
+    fontWeight: '600',
+    lineHeight: 16,
+  },
+  zoneOutTime: {
+    color: '#7F1D1D',
+    fontSize: 10.5,
+    fontWeight: '700',
+    marginTop: 2,
+  },
+  zoneOutCta: {
+    backgroundColor: '#DC2626',
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 10,
+  },
+  zoneOutCtaText: {
+    color: '#FFFFFF',
+    fontSize: 11,
+    fontWeight: '800',
+  },
+  zoneOutModalIcon: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
+    backgroundColor: '#FEE2E2',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  zoneOutModalBox: {
+    marginTop: 12,
+    borderRadius: 14,
+    backgroundColor: '#FEF2F2',
+    borderWidth: 1,
+    borderColor: '#FECACA',
+    padding: 12,
+    gap: 6,
+  },
+  zoneOutModalWarnText: {
+    color: '#991B1B',
+    fontSize: 13,
+    fontWeight: '800',
+    lineHeight: 18,
+  },
+  zoneOutModalPenaltyText: {
+    color: '#B91C1C',
+    fontSize: 12.5,
+    fontWeight: '600',
+    lineHeight: 18,
   },
 });

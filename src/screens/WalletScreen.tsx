@@ -7,6 +7,7 @@ import {
   Image,
   Linking,
   Modal,
+  Platform,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -15,6 +16,8 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import { WebView } from 'react-native-webview';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const SLICK_CARD_ICON = require('../../assets/slick-card-icon.png');
@@ -23,6 +26,12 @@ import {
   checkSubscriptionRazorpayStatus,
   createSubscriptionRazorpayLink,
 } from '../services/driverSyncService';
+import {
+  buildNextBillingCycle,
+  getOverdueDaysCount,
+  getRentBannerState,
+  refreshSubscriptionPenalty,
+} from '../services/subscriptionPenalty';
 import { useBms } from '../store/BmsContext';
 import { ThemePalette } from '../theme/colors';
 
@@ -51,6 +60,7 @@ interface PendingRazorpaySession {
   shortUrl: string;
   amountInr: number;
   targetEntry: CycleLedgerEntry | null;
+  targetSubscription?: DriverSubscriptionInfo | null;
 }
 
 function formatReadableDate(ymd?: string): string {
@@ -103,8 +113,20 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
   const isDark = settings.themeMode !== 'light';
   const styles = useMemo(() => createStyles(theme, isDark), [theme, isDark]);
 
-  const sub: DriverSubscriptionInfo | null =
-    settings.syncedDriver?.subscription || null;
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNowMs(Date.now()), 60000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const sub: DriverSubscriptionInfo | null = useMemo(
+    () =>
+      refreshSubscriptionPenalty(
+        settings.syncedDriver?.subscription || null,
+        new Date(nowMs)
+      ),
+    [settings.syncedDriver?.subscription, nowMs]
+  );
 
   const [ledger, setLedger] = useState<CycleLedgerEntry[]>([]);
   const [refreshing, setRefreshing] = useState(false);
@@ -152,11 +174,7 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
     if (!sub) return;
     const entryId = `${sub.planId}:${sub.cycleStartDate}:${sub.cycleEndDate}`;
     const today = todayYmd();
-    const isPastEnd = Boolean(sub.cycleEndDate && today > sub.cycleEndDate);
-    const resolvedStatus: CycleLedgerEntry['status'] =
-      sub.paymentStatus === 'Pending' && isPastEnd
-        ? 'Overdue'
-        : sub.paymentStatus;
+    const resolvedStatus: CycleLedgerEntry['status'] = sub.paymentStatus;
 
     setLedger((prev) => {
       const next: CycleLedgerEntry[] = prev.map((item) => {
@@ -224,13 +242,13 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
     ? `${sub.planId}:${sub.cycleStartDate}:${sub.cycleEndDate}`
     : null;
 
-  // Past/overdue unpaid cycles
+  // Older unpaid cycles (current cycle is shown on the main green card above)
   const overdueOrPastDueEntries = useMemo(
     () =>
       ledger.filter(
         (item) =>
-          item.status === 'Overdue' ||
-          (item.id !== currentEntryId && item.status === 'Pending')
+          item.id !== currentEntryId &&
+          (item.status === 'Overdue' || item.status === 'Pending')
       ),
     [ledger, currentEntryId]
   );
@@ -246,21 +264,61 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
     [ledger]
   );
 
+  const isCurrentCycleSettled = Boolean(
+    sub && (sub.paymentStatus === 'Paid' || sub.paymentStatus === 'Waived')
+  );
+
+  // Only roll the main green card to next week after Saturday night ends (today > cycleEndDate)
+  const hasCycleEnded = Boolean(
+    sub && sub.cycleEndDate && todayYmd() > sub.cycleEndDate
+  );
+
+  const nextCycleSub: DriverSubscriptionInfo | null = useMemo(
+    () =>
+      isCurrentCycleSettled && sub
+        ? buildNextBillingCycle(sub, new Date(nowMs))
+        : null,
+    [isCurrentCycleSettled, sub, nowMs]
+  );
+
+  const rolledOverToNext = Boolean(
+    isCurrentCycleSettled && hasCycleEnded && nextCycleSub
+  );
+
+  // Green card shows next week automatically after Saturday night ends;
+  // while still in the paid week (through Saturday night), green card confirms PAID.
+  const displaySub: DriverSubscriptionInfo | null = rolledOverToNext
+    ? nextCycleSub
+    : sub;
+
+  const showAdvanceInBillingCycles = Boolean(
+    isCurrentCycleSettled && !hasCycleEnded && nextCycleSub
+  );
+
   const activeCycleStatus = useMemo(() => {
-    if (!sub) return null;
-    const today = todayYmd();
-    if (
-      sub.paymentStatus === 'Pending' &&
-      sub.cycleEndDate &&
-      today > sub.cycleEndDate
-    ) {
-      return 'Overdue' as const;
-    }
-    return sub.paymentStatus;
-  }, [sub]);
+    if (!displaySub) return null;
+    return displaySub.paymentStatus;
+  }, [displaySub]);
+
+  const isFutureAdvanceCycle = Boolean(
+    displaySub &&
+      displaySub.paymentStatus === 'Pending' &&
+      todayYmd() < displaySub.cycleStartDate
+  );
+
+  const activeBadgeLabel = isFutureAdvanceCycle
+    ? 'ADVANCE PAY'
+    : activeCycleStatus
+      ? activeCycleStatus.toUpperCase()
+      : '';
 
   const canPayCurrentCycle =
     activeCycleStatus === 'Pending' || activeCycleStatus === 'Overdue';
+
+  const rentBanner = useMemo(
+    () => getRentBannerState(displaySub, new Date(nowMs)),
+    [displaySub, nowMs]
+  );
 
   const markPaymentCompleteLocally = useCallback(
     async (
@@ -289,12 +347,12 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
           const next = prev.map((item) =>
             item.id === target.id
               ? {
-                  ...item,
-                  status: 'Paid' as const,
-                  paidAt: nowIso,
-                  paymentMethod: 'Razorpay',
-                  transactionRef: paymentId || session.paymentLinkId,
-                }
+                ...item,
+                status: 'Paid' as const,
+                paidAt: nowIso,
+                paymentMethod: 'Razorpay',
+                transactionRef: paymentId || session.paymentLinkId,
+              }
               : item
           );
           void AsyncStorage.setItem(storageKey, JSON.stringify(next)).catch(
@@ -332,6 +390,7 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
           driverId: settings.syncedDriver?.driverId,
           mobileNumber: settings.ownerPhone,
           paymentLinkId: session.paymentLinkId,
+          targetSubscription: session.targetSubscription || null,
           baseUrl: settings.adminSyncUrl,
         });
         if (res.paid) {
@@ -343,7 +402,7 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
         } else if (!silent) {
           setErrorMessage(
             res.error ||
-              `Razorpay status: ${res.status || 'pending'}. Complete payment in Razorpay and tap Verify.`
+            `Razorpay status: ${res.status || 'pending'}. Complete payment in Razorpay and tap Verify.`
           );
         }
       } finally {
@@ -360,12 +419,12 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
     ]
   );
 
-  // Auto-poll Razorpay status while checkout modal is open + on foreground resume
+  // Auto-poll Razorpay status while in-app checkout is open + on foreground resume
   useEffect(() => {
     if (!rzpSession) return;
     const interval = setInterval(() => {
       void verifyRazorpaySession(rzpSession, true);
-    }, 3500);
+    }, 2500);
     const subApp = AppState.addEventListener('change', (state) => {
       if (state === 'active') {
         void verifyRazorpaySession(rzpSession, true);
@@ -377,9 +436,29 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
     };
   }, [rzpSession, verifyRazorpaySession]);
 
-  const handleStartRazorpayPayment = async (target?: CycleLedgerEntry) => {
-    if (!sub && !target) return;
-    const amountInr = Number(target?.amountInr ?? sub?.finalPayableInr ?? 0);
+  const handleOpenExternalUpiUrl = useCallback((rawUrl: string) => {
+    let targetUrl = rawUrl;
+    if (/^intent:\/\//i.test(rawUrl)) {
+      const schemeMatch = rawUrl.match(/;scheme=([^;]+)/i);
+      const scheme = schemeMatch?.[1] || 'upi';
+      targetUrl = rawUrl
+        .replace(/^intent:\/\//i, `${scheme}://`)
+        .replace(/#Intent;.*$/i, '');
+    }
+    void Linking.openURL(targetUrl).catch(() => {
+      setErrorMessage('No compatible UPI app found on this device. Try UPI ID, Card, or Netbanking inside checkout.');
+    });
+  }, []);
+
+  const handleStartRazorpayPayment = async (
+    target?: CycleLedgerEntry,
+    targetSubscription?: DriverSubscriptionInfo | null
+  ) => {
+    const activeTargetSub = targetSubscription || displaySub;
+    if (!activeTargetSub && !target) return;
+    const amountInr = Number(
+      target?.amountInr ?? activeTargetSub?.finalPayableInr ?? 0
+    );
     if (amountInr < 1) {
       setErrorMessage('Invalid payable amount.');
       return;
@@ -393,8 +472,9 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
         driverId: settings.syncedDriver?.driverId,
         mobileNumber: settings.ownerPhone,
         driverName: settings.ownerName || 'Slick Driver',
-        planName: target?.planName || sub?.planName || 'Subscription',
+        planName: target?.planName || activeTargetSub?.planName || 'Subscription',
         amountInr,
+        targetSubscription: targetSubscription || null,
         baseUrl: settings.adminSyncUrl,
       });
 
@@ -408,9 +488,12 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
         shortUrl: res.shortUrl,
         amountInr,
         targetEntry: target || null,
+        targetSubscription: targetSubscription || null,
       };
       setRzpSession(session);
-      void Linking.openURL(res.shortUrl).catch(() => undefined);
+      if (Platform.OS === 'web') {
+        void Linking.openURL(res.shortUrl).catch(() => undefined);
+      }
     } finally {
       setCreatingLink(false);
     }
@@ -465,7 +548,7 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
             />
           }
         >
-          {sub ? (
+          {displaySub ? (
             <>
               {/* Plan & Subscription Overview */}
               <View style={styles.whiteCard}>
@@ -473,12 +556,14 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
                   <View style={styles.cardHeaderIcon}>
                     <Ionicons name="ribbon-outline" size={16} color={theme.textPrimary} />
                   </View>
-                  <Text style={styles.cardHeaderTitle}>Plan &amp; Subscription</Text>
+                  <Text style={styles.cardHeaderTitle}>
+                    {rolledOverToNext ? 'Next Cycle Plan & Subscription' : 'Plan & Subscription'}
+                  </Text>
                 </View>
                 <View style={styles.bentoGrid}>
                   <View style={styles.bentoTile}>
                     <Text style={styles.bentoLabel}>Subscription Plan</Text>
-                    <Text style={styles.bentoValue}>{sub.planName}</Text>
+                    <Text style={styles.bentoValue}>{displaySub.planName}</Text>
                   </View>
                   <View style={styles.bentoTile}>
                     <Text style={styles.bentoLabel}>Status</Text>
@@ -489,25 +574,27 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
                         activeCycleStatus === 'Overdue' && { color: '#DC2626' },
                       ]}
                     >
-                      {activeCycleStatus || sub.paymentStatus}
+                      {isFutureAdvanceCycle
+                        ? 'Advance Pay'
+                        : activeCycleStatus || displaySub.paymentStatus}
                     </Text>
                   </View>
                   <View style={styles.bentoTileFull}>
                     <Text style={styles.bentoLabel}>Billing Schedule</Text>
                     <Text style={styles.bentoValue}>
-                      {sub.cycleScheduleLabel || sub.frequency.toUpperCase()}
+                      {displaySub.cycleScheduleLabel || displaySub.frequency.toUpperCase()}
                     </Text>
                   </View>
                   <View style={styles.bentoTile}>
                     <Text style={styles.bentoLabel}>Plan Started</Text>
                     <Text style={styles.bentoValue}>
-                      {formatReadableDate(sub.assignedDate || sub.cycleStartDate)}
+                      {formatReadableDate(displaySub.assignedDate || displaySub.cycleStartDate)}
                     </Text>
                   </View>
                   <View style={styles.bentoTile}>
                     <Text style={styles.bentoLabel}>Cycle Days</Text>
                     <Text style={styles.bentoValue}>
-                      {sub.activeDays} / {sub.cycleTotalDays} days
+                      {displaySub.activeDays} / {displaySub.cycleTotalDays} days
                     </Text>
                   </View>
                 </View>
@@ -525,13 +612,13 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
                   <View style={styles.bentoTile}>
                     <Text style={styles.bentoLabel}>Cycle Started</Text>
                     <Text style={styles.bentoValue}>
-                      {formatReadableDate(sub.cycleStartDate)}
+                      {formatReadableDate(displaySub.cycleStartDate)}
                     </Text>
                   </View>
                   <View style={styles.bentoTile}>
                     <Text style={styles.bentoLabel}>Pay By / End Date</Text>
                     <Text style={styles.bentoValue}>
-                      {formatReadableDate(sub.cycleEndDate)}
+                      {formatReadableDate(displaySub.cycleEndDate)}
                     </Text>
                   </View>
                 </View>
@@ -549,7 +636,7 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
                   <View style={styles.bentoTile}>
                     <Text style={styles.bentoLabel}>Grace Period</Text>
                     <Text style={styles.bentoValue}>
-                      {sub.gracePeriodHours || 0} hours
+                      {displaySub.gracePeriodHours || 0} hours
                     </Text>
                   </View>
                   <View style={styles.bentoTile}>
@@ -559,7 +646,7 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
                   <View style={styles.bentoTileFull}>
                     <Text style={styles.bentoLabel}>Grace Ends At</Text>
                     <Text style={styles.bentoValue}>
-                      {formatReadableDateTime(sub.graceEndsAt)}
+                      {formatReadableDateTime(displaySub.graceEndsAt)}
                     </Text>
                   </View>
                   <View style={styles.bentoTileFull}>
@@ -567,10 +654,10 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
                     <Text
                       style={[
                         styles.bentoValue,
-                        sub.penaltyAmountInr > 0 && { color: '#DC2626' },
+                        displaySub.penaltyAmountInr > 0 && { color: '#DC2626' },
                       ]}
                     >
-                      ₹{Number(sub.penaltyAmountInr || 0).toLocaleString('en-IN')}
+                      ₹{Number(displaySub.penaltyAmountInr || 0).toLocaleString('en-IN')}
                     </Text>
                   </View>
                 </View>
@@ -588,42 +675,46 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
                   <View style={styles.bentoTile}>
                     <Text style={styles.bentoLabel}>Base Plan Amount</Text>
                     <Text style={styles.bentoValue}>
-                      ₹{Number(sub.baseAmountInr || 0).toLocaleString('en-IN')}
+                      ₹{Number(displaySub.baseAmountInr || 0).toLocaleString('en-IN')}
                     </Text>
                   </View>
                   <View style={styles.bentoTile}>
                     <Text style={styles.bentoLabel}>
-                      GST {sub.gstEnabled ? `(${sub.gstPercent}%)` : ''}
+                      GST {displaySub.gstEnabled ? `(${displaySub.gstPercent}%)` : ''}
                     </Text>
                     <Text style={styles.bentoValue}>
-                      {sub.gstEnabled
-                        ? `₹${Number(sub.gstAmountInr || 0).toLocaleString('en-IN')}`
+                      {displaySub.gstEnabled
+                        ? `₹${Number(displaySub.gstAmountInr || 0).toLocaleString('en-IN')}`
                         : '—'}
                     </Text>
                   </View>
                   <View style={styles.bentoTile}>
                     <Text style={styles.bentoLabel}>Late Penalty</Text>
                     <Text style={styles.bentoValue}>
-                      ₹{Number(sub.penaltyAmountInr || 0).toLocaleString('en-IN')}
+                      ₹{Number(displaySub.penaltyAmountInr || 0).toLocaleString('en-IN')}
                     </Text>
                   </View>
                   <View style={styles.bentoTile}>
                     <Text style={styles.bentoLabel}>Total Payable</Text>
                     <Text style={styles.bentoValue}>
-                      ₹{Number(sub.finalPayableInr || 0).toLocaleString('en-IN')}
+                      ₹{Number(displaySub.finalPayableInr || 0).toLocaleString('en-IN')}
                     </Text>
                   </View>
                 </View>
               </View>
 
-              {canPayCurrentCycle ? (
+              {canPayCurrentCycle && displaySub ? (
                 <TouchableOpacity
                   style={styles.detailsPayCta}
                   activeOpacity={0.85}
                   disabled={creatingLink}
                   onPress={() => {
-                    const currentItem = ledger.find((x) => x.id === currentEntryId);
-                    void handleStartRazorpayPayment(currentItem);
+                    if (rolledOverToNext && nextCycleSub) {
+                      void handleStartRazorpayPayment(undefined, nextCycleSub);
+                    } else {
+                      const currentItem = ledger.find((x) => x.id === currentEntryId);
+                      void handleStartRazorpayPayment(currentItem);
+                    }
                   }}
                 >
                   {creatingLink ? (
@@ -634,7 +725,9 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
                   <Text style={styles.detailsPayCtaText}>
                     {creatingLink
                       ? 'Opening Razorpay...'
-                      : `Pay ₹${Number(sub.finalPayableInr || 0).toLocaleString('en-IN')} via Razorpay`}
+                      : rolledOverToNext && nextCycleSub
+                        ? `Pay ₹${Number(nextCycleSub.finalPayableInr || 0).toLocaleString('en-IN')} via Razorpay`
+                        : `Pay ₹${Number(displaySub.finalPayableInr || 0).toLocaleString('en-IN')} via Razorpay`}
                   </Text>
                 </TouchableOpacity>
               ) : null}
@@ -684,6 +777,86 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
           </View>
         ) : null}
 
+        {rentBanner ? (
+          <View
+            style={[
+              styles.satRentBanner,
+              rentBanner.kind === 'overdue'
+                ? {
+                  backgroundColor: isDark ? '#2B1111' : '#FEE2E2',
+                  borderColor: isDark ? '#DC2626' : '#EF4444',
+                }
+                : {
+                  backgroundColor: isDark ? '#2B1F09' : '#FEF3C7',
+                  borderColor: isDark ? '#B45309' : '#F59E0B',
+                },
+            ]}
+          >
+            <View
+              style={[
+                styles.satRentIconBox,
+                rentBanner.kind === 'overdue'
+                  ? { backgroundColor: isDark ? '#450A0A' : '#FECACA' }
+                  : { backgroundColor: isDark ? '#451A03' : '#FDE68A' },
+              ]}
+            >
+              <Ionicons
+                name={
+                  rentBanner.kind === 'overdue'
+                    ? 'alert-circle-outline'
+                    : 'warning-outline'
+                }
+                size={18}
+                color={
+                  rentBanner.kind === 'overdue'
+                    ? isDark
+                      ? '#FCA5A5'
+                      : '#DC2626'
+                    : isDark
+                      ? '#FBBF24'
+                      : '#B45309'
+                }
+              />
+            </View>
+            <View style={styles.satRentCopy}>
+              <Text
+                style={[
+                  styles.satRentTitle,
+                  {
+                    color:
+                      rentBanner.kind === 'overdue'
+                        ? isDark
+                          ? '#FECACA'
+                          : '#991B1B'
+                        : isDark
+                          ? '#FDE68A'
+                          : '#92400E',
+                  },
+                ]}
+              >
+                {rentBanner.title}
+              </Text>
+              <Text
+                style={[
+                  styles.satRentSub,
+                  {
+                    color:
+                      rentBanner.kind === 'overdue'
+                        ? isDark
+                          ? '#FCA5A5'
+                          : '#B91C1C'
+                        : isDark
+                          ? '#FCD34D'
+                          : '#B45309',
+                  },
+                ]}
+              >
+                {rentBanner.subtitle}
+              </Text>
+            </View>
+          </View>
+        ) : null}
+
         {/* 1. GREEN DEBIT/CREDIT CARD STYLE PLAN CARD */}
         <View style={styles.greenCard}>
           {/* Decorative card circles */}
@@ -703,28 +876,43 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
               <Text style={styles.cardBrandText}>SLICK PLAN</Text>
             </View>
 
-            {sub && activeCycleStatus ? (
+            {displaySub && activeCycleStatus ? (
               <View
                 style={[styles.cardStatusPill, { backgroundColor: cardBadge.bg }]}
               >
                 <Text
                   style={[styles.cardStatusText, { color: cardBadge.text }]}
                 >
-                  {activeCycleStatus.toUpperCase()}
+                  {activeBadgeLabel}
                 </Text>
               </View>
             ) : null}
           </View>
 
-          {sub ? (
+          {displaySub ? (
             <>
               {/* Direct Plan Amount + "Your Plan" */}
               <View style={styles.cardAmountSection}>
                 <Text style={styles.cardAmountValue}>
-                  ₹{Number(sub.finalPayableInr || 0).toLocaleString('en-IN')}
+                  ₹{Number(displaySub.finalPayableInr || 0).toLocaleString('en-IN')}
                 </Text>
                 <Text style={styles.cardPlanLabel}>
-                  Your Plan • {sub.planName}
+                  {rolledOverToNext
+                    ? 'Next Cycle'
+                    : isCurrentCycleSettled && !hasCycleEnded
+                      ? 'This week payment done'
+                      : 'Your Plan'}{' '}
+                  • {displaySub.planName}
+                  {rolledOverToNext ? ` (${displaySub.cycleTotalDays} days)` : ''}
+                  {displaySub.penaltyAmountInr > 0
+                    ? ` (incl. ₹${Number(displaySub.penaltyAmountInr).toLocaleString('en-IN')} penalty${displaySub.penaltyFrequency === 'per_day'
+                      ? (() => {
+                        const d = getOverdueDaysCount(displaySub, new Date(nowMs));
+                        return d > 0 ? ` • ${d} ${d === 1 ? 'day' : 'days'}` : '';
+                      })()
+                      : ''
+                    })`
+                    : ''}
                 </Text>
               </View>
 
@@ -734,13 +922,13 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
                   <View style={styles.cardDateBlock}>
                     <Text style={styles.cardDateCaption}>STARTED</Text>
                     <Text style={styles.cardDateText}>
-                      {formatReadableDate(sub.cycleStartDate)}
+                      {formatReadableDate(displaySub.cycleStartDate)}
                     </Text>
                   </View>
                   <View style={styles.cardDateBlock}>
                     <Text style={styles.cardDateCaption}>PAY BY</Text>
                     <Text style={styles.cardDateText}>
-                      {formatReadableDate(sub.cycleEndDate)}
+                      {formatReadableDate(displaySub.cycleEndDate)}
                     </Text>
                   </View>
                 </View>
@@ -751,10 +939,14 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
                     activeOpacity={0.85}
                     disabled={creatingLink}
                     onPress={() => {
-                      const currentItem = ledger.find(
-                        (x) => x.id === currentEntryId
-                      );
-                      void handleStartRazorpayPayment(currentItem);
+                      if (rolledOverToNext && nextCycleSub) {
+                        void handleStartRazorpayPayment(undefined, nextCycleSub);
+                      } else {
+                        const currentItem = ledger.find(
+                          (x) => x.id === currentEntryId
+                        );
+                        void handleStartRazorpayPayment(currentItem);
+                      }
                     }}
                   >
                     {creatingLink ? (
@@ -763,7 +955,11 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
                       <Ionicons name="card-outline" size={16} color="#C8F23A" />
                     )}
                     <Text style={styles.cardPayBtnText}>
-                      {creatingLink ? 'Opening...' : 'Pay Now'}
+                      {creatingLink
+                        ? 'Opening...'
+                        : isFutureAdvanceCycle
+                          ? 'Pay Advance'
+                          : 'Pay Now'}
                     </Text>
                   </TouchableOpacity>
                 ) : (
@@ -859,115 +1055,359 @@ export const WalletScreen: React.FC<WalletScreenProps> = ({
           />
         </TouchableOpacity>
 
-        {/* 3. PAYMENT HISTORY */}
+        {/* 3. BILLING CYCLES (replaces Payment History) */}
         <View style={styles.historySection}>
-          <Text style={styles.sectionHeading}>Payment History</Text>
+          <Text style={styles.sectionHeading}>Billing Cycles</Text>
 
-          {paymentHistory.length === 0 ? (
+          {!displaySub && paymentHistory.length === 0 ? (
             <View style={styles.whiteCard}>
               <Text style={styles.emptyMutedText}>
-                No completed payments yet.
+                No billing cycles yet.
               </Text>
             </View>
           ) : (
-            paymentHistory.map((item) => (
-              <View key={item.id} style={styles.historyCard}>
-                <View style={styles.historyIconWrap}>
-                  <Ionicons
-                    name="checkmark-circle"
-                    size={18}
-                    color="#16A34A"
-                  />
-                </View>
-                <View style={{ flex: 1 }}>
-                  <Text style={styles.historyTitle}>
-                    {item.planName} Plan
-                  </Text>
-                  <Text style={styles.historyMeta}>
-                    {formatReadableDate(item.cycleStartDate)} –{' '}
-                    {formatReadableDate(item.cycleEndDate)}
-                  </Text>
-                  <Text style={styles.historySubMeta}>
-                    Paid via {item.paymentMethod || 'Razorpay'}
-                    {item.transactionRef ? ` • ${item.transactionRef}` : ''}
-                  </Text>
-                </View>
-                <View style={styles.historyRight}>
-                  <Text style={styles.historyAmount}>
-                    ₹{item.amountInr.toLocaleString('en-IN')}
-                  </Text>
-                  <Text style={styles.historyDate}>
-                    {formatReadableDate(
-                      (item.paidAt || item.cycleEndDate).slice(0, 10)
-                    )}
-                  </Text>
-                </View>
+            <View style={styles.whiteCard}>
+              <View style={{ gap: 10 }}>
+                {paymentHistory
+                  .slice()
+                  .reverse()
+                  .map((item, idx) => (
+                    <React.Fragment key={item.id}>
+                      {idx > 0 ? <View style={styles.cycleStepDivider} /> : null}
+                      <View style={styles.cycleStepRow}>
+                        <View
+                          style={[
+                            styles.cycleStepDot,
+                            { backgroundColor: '#DCFCE7' },
+                          ]}
+                        >
+                          <Ionicons
+                            name="checkmark-circle"
+                            size={18}
+                            color="#16A34A"
+                          />
+                        </View>
+                        <View style={{ flex: 1 }}>
+                          <Text style={styles.cycleStepTitle}>
+                            Week {idx + 1} • Completed
+                          </Text>
+                          <Text style={styles.cycleStepSub}>
+                            {formatReadableDate(item.cycleStartDate)} –{' '}
+                            {formatReadableDate(item.cycleEndDate)}
+                          </Text>
+                          <Text style={styles.cycleStepSub}>
+                            Paid via {item.paymentMethod || 'Razorpay'}
+                            {item.transactionRef
+                              ? ` • ${item.transactionRef}`
+                              : ''}
+                          </Text>
+                        </View>
+                        <View style={styles.cycleStepRight}>
+                          <Text style={styles.cycleStepAmount}>
+                            ₹{item.amountInr.toLocaleString('en-IN')}
+                          </Text>
+                          <Text
+                            style={[
+                              styles.cycleStepBadge,
+                              { color: '#16A34A' },
+                            ]}
+                          >
+                            PAID
+                          </Text>
+                          <Text style={styles.historyDate}>
+                            {formatReadableDate(
+                              (item.paidAt || item.cycleEndDate).slice(0, 10)
+                            )}
+                          </Text>
+                        </View>
+                      </View>
+                    </React.Fragment>
+                  ))}
+
+                {displaySub && canPayCurrentCycle ? (
+                  <>
+                    {paymentHistory.length > 0 ? (
+                      <View style={styles.cycleStepDivider} />
+                    ) : null}
+                    <View style={styles.cycleStepRow}>
+                      <View
+                        style={[
+                          styles.cycleStepDot,
+                          {
+                            backgroundColor:
+                              displaySub.paymentStatus === 'Overdue'
+                                ? '#FEE2E2'
+                                : '#ECFCCB',
+                          },
+                        ]}
+                      >
+                        <Ionicons
+                          name={
+                            displaySub.paymentStatus === 'Overdue'
+                              ? 'alert-circle'
+                              : 'calendar-outline'
+                          }
+                          size={17}
+                          color={
+                            displaySub.paymentStatus === 'Overdue'
+                              ? '#DC2626'
+                              : '#3F6212'
+                          }
+                        />
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.cycleStepTitle}>
+                          Week {paymentHistory.length + 1} •{' '}
+                          {isFutureAdvanceCycle
+                            ? 'Next Cycle (Advance Pay)'
+                            : displaySub.paymentStatus === 'Overdue'
+                              ? 'Overdue'
+                              : 'Current Cycle'}
+                        </Text>
+                        <Text style={styles.cycleStepSub}>
+                          {formatReadableDate(displaySub.cycleStartDate)} –{' '}
+                          {formatReadableDate(displaySub.cycleEndDate)} (
+                          {displaySub.activeDays}{' '}
+                          {displaySub.activeDays === 1 ? 'day' : 'days'})
+                        </Text>
+                      </View>
+                      <View style={styles.cycleStepRight}>
+                        <Text style={styles.cycleStepAmount}>
+                          ₹
+                          {Number(displaySub.finalPayableInr || 0).toLocaleString(
+                            'en-IN'
+                          )}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.cycleStepBadge,
+                            {
+                              color:
+                                displaySub.paymentStatus === 'Overdue'
+                                  ? '#DC2626'
+                                  : '#3F6212',
+                            },
+                          ]}
+                        >
+                          {isFutureAdvanceCycle
+                            ? 'ADVANCE'
+                            : displaySub.paymentStatus.toUpperCase()}
+                        </Text>
+                      </View>
+                    </View>
+                  </>
+                ) : null}
+
+                {showAdvanceInBillingCycles && nextCycleSub ? (
+                  <>
+                    {paymentHistory.length > 0 ? (
+                      <View style={styles.cycleStepDivider} />
+                    ) : null}
+                    <View style={styles.cycleStepRow}>
+                      <View
+                        style={[
+                          styles.cycleStepDot,
+                          { backgroundColor: '#ECFCCB' },
+                        ]}
+                      >
+                        <Ionicons
+                          name="calendar-outline"
+                          size={17}
+                          color="#3F6212"
+                        />
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.cycleStepTitle}>
+                          Week {paymentHistory.length + 1} • Next Week (Advance Pay)
+                        </Text>
+                        <Text style={styles.cycleStepSub}>
+                          {formatReadableDate(nextCycleSub.cycleStartDate)} –{' '}
+                          {formatReadableDate(nextCycleSub.cycleEndDate)} (
+                          {nextCycleSub.cycleTotalDays}{' '}
+                          {nextCycleSub.cycleTotalDays === 1 ? 'day' : 'days'})
+                        </Text>
+                      </View>
+                      <View style={styles.cycleStepRight}>
+                        <Text style={styles.cycleStepAmount}>
+                          ₹
+                          {Number(nextCycleSub.finalPayableInr || 0).toLocaleString(
+                            'en-IN'
+                          )}
+                        </Text>
+                        <TouchableOpacity
+                          style={styles.advancePayMiniBtn}
+                          activeOpacity={0.85}
+                          disabled={creatingLink}
+                          onPress={() =>
+                            void handleStartRazorpayPayment(undefined, nextCycleSub)
+                          }
+                        >
+                          <Text style={styles.advancePayMiniBtnText}>
+                            {creatingLink ? 'Opening...' : 'Pay Advance'}
+                          </Text>
+                        </TouchableOpacity>
+                      </View>
+                    </View>
+                  </>
+                ) : null}
               </View>
-            ))
+            </View>
           )}
         </View>
       </ScrollView>
 
-      {/* Razorpay Payment Verification Modal */}
+      {/* In-App Razorpay Checkout Modal (WebView on Native, Verification Card on Web) */}
       <Modal
         visible={Boolean(rzpSession)}
-        transparent
-        animationType="fade"
+        transparent={Platform.OS === 'web'}
+        animationType={Platform.OS === 'web' ? 'fade' : 'slide'}
         onRequestClose={() => setRzpSession(null)}
       >
-        <View style={styles.modalBackdrop}>
-          <Pressable
-            style={StyleSheet.absoluteFill}
-            onPress={() => setRzpSession(null)}
-          />
-          <View style={styles.modalCard}>
-            <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Razorpay Payment</Text>
-              <TouchableOpacity onPress={() => setRzpSession(null)}>
-                <Ionicons name="close" size={20} color={theme.textSecondary} />
-              </TouchableOpacity>
-            </View>
+        {Platform.OS === 'web' ? (
+          <View style={styles.modalBackdrop}>
+            <Pressable
+              style={StyleSheet.absoluteFill}
+              onPress={() => setRzpSession(null)}
+            />
+            <View style={styles.modalCard}>
+              <View style={styles.modalHeader}>
+                <Text style={styles.modalTitle}>Razorpay Payment</Text>
+                <TouchableOpacity onPress={() => setRzpSession(null)}>
+                  <Ionicons name="close" size={20} color={theme.textSecondary} />
+                </TouchableOpacity>
+              </View>
 
-            <View style={styles.rzpAmountBox}>
-              <Text style={styles.rzpAmountLabel}>PAYABLE AMOUNT</Text>
-              <Text style={styles.rzpAmountValue}>
-                ₹{Number(rzpSession?.amountInr || 0).toLocaleString('en-IN')}
-              </Text>
-              <Text style={styles.rzpAmountSub}>
-                Complete payment in the opened Razorpay checkout page. Status updates automatically once paid.
-              </Text>
-            </View>
+              <View style={styles.rzpAmountBox}>
+                <Text style={styles.rzpAmountLabel}>PAYABLE AMOUNT</Text>
+                <Text style={styles.rzpAmountValue}>
+                  ₹{Number(rzpSession?.amountInr || 0).toLocaleString('en-IN')}
+                </Text>
+                <Text style={styles.rzpAmountSub}>
+                  Complete payment in the opened Razorpay checkout page. Status updates automatically once paid.
+                </Text>
+              </View>
 
-            <TouchableOpacity
-              style={styles.rzpVerifyBtn}
-              disabled={verifyingPayment}
-              onPress={() =>
-                rzpSession && void verifyRazorpaySession(rzpSession, false)
-              }
-            >
-              {verifyingPayment ? (
-                <ActivityIndicator size="small" color="#111827" />
-              ) : (
-                <Ionicons name="checkmark-circle" size={18} color="#111827" />
-              )}
-              <Text style={styles.rzpVerifyText}>
-                {verifyingPayment ? 'Checking Razorpay...' : 'Verify Payment Status'}
-              </Text>
-            </TouchableOpacity>
-
-            {rzpSession?.shortUrl ? (
               <TouchableOpacity
-                style={styles.rzpReopenBtn}
+                style={styles.rzpVerifyBtn}
+                disabled={verifyingPayment}
                 onPress={() =>
-                  void Linking.openURL(rzpSession.shortUrl).catch(() => undefined)
+                  rzpSession && void verifyRazorpaySession(rzpSession, false)
                 }
               >
-                <Ionicons name="open-outline" size={16} color={theme.textPrimary} />
-                <Text style={styles.rzpReopenText}>Open Razorpay Checkout Again</Text>
+                {verifyingPayment ? (
+                  <ActivityIndicator size="small" color="#111827" />
+                ) : (
+                  <Ionicons name="checkmark-circle" size={18} color="#111827" />
+                )}
+                <Text style={styles.rzpVerifyText}>
+                  {verifyingPayment ? 'Checking Razorpay...' : 'Verify Payment Status'}
+                </Text>
               </TouchableOpacity>
-            ) : null}
+
+              {rzpSession?.shortUrl ? (
+                <TouchableOpacity
+                  style={styles.rzpReopenBtn}
+                  onPress={() =>
+                    void Linking.openURL(rzpSession.shortUrl).catch(() => undefined)
+                  }
+                >
+                  <Ionicons name="open-outline" size={16} color={theme.textPrimary} />
+                  <Text style={styles.rzpReopenText}>Open Razorpay Checkout Again</Text>
+                </TouchableOpacity>
+              ) : null}
+            </View>
           </View>
-        </View>
+        ) : (
+          <SafeAreaView style={styles.rzpWebModalSafe} edges={['top', 'bottom']}>
+            <View style={styles.rzpWebHeader}>
+              <TouchableOpacity
+                style={styles.rzpWebCloseBtn}
+                onPress={() => {
+                  const cur = rzpSession;
+                  setRzpSession(null);
+                  if (cur) {
+                    void verifyRazorpaySession(cur, true);
+                  }
+                }}
+                activeOpacity={0.8}
+              >
+                <Ionicons name="arrow-back" size={18} color={theme.textPrimary} />
+                <Text style={styles.rzpWebCloseText}>Back</Text>
+              </TouchableOpacity>
+
+              <View style={styles.rzpWebTitleWrap}>
+                <Text style={styles.rzpWebTitle} numberOfLines={1}>
+                  Razorpay Secure Pay
+                </Text>
+                <Text style={styles.rzpWebSub}>
+                  ₹{Number(rzpSession?.amountInr || 0).toLocaleString('en-IN')} • Auto-verifying
+                </Text>
+              </View>
+
+              <TouchableOpacity
+                style={styles.rzpWebVerifyPill}
+                disabled={verifyingPayment}
+                onPress={() =>
+                  rzpSession && void verifyRazorpaySession(rzpSession, false)
+                }
+                activeOpacity={0.85}
+              >
+                {verifyingPayment ? (
+                  <ActivityIndicator size="small" color="#111827" />
+                ) : (
+                  <Ionicons name="checkmark-circle" size={14} color="#111827" />
+                )}
+                <Text style={styles.rzpWebVerifyPillText}>
+                  {verifyingPayment ? 'Checking' : 'Verify'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+
+            {rzpSession?.shortUrl ? (
+              <WebView
+                source={{ uri: rzpSession.shortUrl }}
+                style={styles.rzpWebView}
+                javaScriptEnabled
+                domStorageEnabled
+                thirdPartyCookiesEnabled
+                sharedCookiesEnabled
+                setSupportMultipleWindows={false}
+                startInLoadingState
+                renderLoading={() => (
+                  <View style={styles.rzpWebLoading}>
+                    <ActivityIndicator size="large" color="#65A30D" />
+                    <Text style={styles.rzpWebLoadingText}>
+                      Opening Razorpay Checkout...
+                    </Text>
+                  </View>
+                )}
+                onShouldStartLoadWithRequest={(req) => {
+                  const url = req.url || '';
+                  if (
+                    /^https?:\/\//i.test(url) ||
+                    /^about:/i.test(url) ||
+                    /^blob:/i.test(url) ||
+                    /^data:/i.test(url)
+                  ) {
+                    return true;
+                  }
+                  handleOpenExternalUpiUrl(url);
+                  return false;
+                }}
+                onNavigationStateChange={(nav) => {
+                  const url = nav.url || '';
+                  if (
+                    rzpSession &&
+                    (url.includes('razorpay_payment_id') ||
+                      url.includes('razorpay_payment_link_status=paid'))
+                  ) {
+                    void verifyRazorpaySession(rzpSession, true);
+                  }
+                }}
+              />
+            ) : null}
+          </SafeAreaView>
+        )}
       </Modal>
     </View>
   );
@@ -1454,6 +1894,166 @@ const createStyles = (theme: ThemePalette, isDark: boolean) => {
       color: theme.textPrimary,
       fontSize: 13,
       fontWeight: '700',
+    },
+    rzpWebModalSafe: {
+      flex: 1,
+      backgroundColor: cardBg,
+    },
+    rzpWebHeader: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      paddingHorizontal: 12,
+      paddingVertical: 10,
+      borderBottomWidth: 1,
+      borderBottomColor: isDark ? 'rgba(255,255,255,0.08)' : '#E2E8F0',
+      backgroundColor: cardBg,
+      gap: 10,
+    },
+    rzpWebCloseBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 4,
+      paddingHorizontal: 10,
+      paddingVertical: 7,
+      borderRadius: 10,
+      backgroundColor: tileBg,
+    },
+    rzpWebCloseText: {
+      color: theme.textPrimary,
+      fontSize: 12.5,
+      fontWeight: '700',
+    },
+    rzpWebTitleWrap: {
+      flex: 1,
+      alignItems: 'center',
+    },
+    rzpWebTitle: {
+      color: theme.textPrimary,
+      fontSize: 14,
+      fontWeight: '800',
+    },
+    rzpWebSub: {
+      color: theme.textSecondary,
+      fontSize: 11,
+      fontWeight: '600',
+      marginTop: 1,
+    },
+    rzpWebVerifyPill: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 4,
+      paddingHorizontal: 11,
+      paddingVertical: 7,
+      borderRadius: 999,
+      backgroundColor: '#C8F23A',
+    },
+    rzpWebVerifyPillText: {
+      color: '#111827',
+      fontSize: 12,
+      fontWeight: '800',
+    },
+    rzpWebView: {
+      flex: 1,
+      backgroundColor: '#FFFFFF',
+    },
+    rzpWebLoading: {
+      position: 'absolute',
+      top: 0,
+      left: 0,
+      right: 0,
+      bottom: 0,
+      alignItems: 'center',
+      justifyContent: 'center',
+      backgroundColor: '#FFFFFF',
+      gap: 10,
+    },
+    rzpWebLoadingText: {
+      color: '#334155',
+      fontSize: 13,
+      fontWeight: '600',
+    },
+    satRentBanner: {
+      borderRadius: 16,
+      borderWidth: 1,
+      paddingHorizontal: 12,
+      paddingVertical: 10,
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 10,
+    },
+    satRentIconBox: {
+      width: 34,
+      height: 34,
+      borderRadius: 10,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    satRentCopy: {
+      flex: 1,
+      gap: 2,
+    },
+    satRentTitle: {
+      fontSize: 13,
+      fontWeight: '800',
+    },
+    satRentSub: {
+      fontSize: 11.5,
+      fontWeight: '600',
+    },
+    cycleStepRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 12,
+    },
+    cycleStepDot: {
+      width: 34,
+      height: 34,
+      borderRadius: 12,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    cycleStepTitle: {
+      color: theme.textPrimary,
+      fontSize: 13.5,
+      fontWeight: '800',
+    },
+    cycleStepSub: {
+      color: theme.textSecondary,
+      fontSize: 11.5,
+      fontWeight: '600',
+      marginTop: 2,
+    },
+    cycleStepRight: {
+      alignItems: 'flex-end',
+      gap: 2,
+    },
+    cycleStepAmount: {
+      color: theme.textPrimary,
+      fontSize: 13.5,
+      fontWeight: '800',
+    },
+    cycleStepBadge: {
+      fontSize: 10,
+      fontWeight: '800',
+      letterSpacing: 0.4,
+    },
+    cycleStepDivider: {
+      height: 1,
+      backgroundColor: theme.border,
+      marginLeft: 46,
+    },
+    advancePayMiniBtn: {
+      marginTop: 4,
+      backgroundColor: '#111827',
+      borderRadius: 999,
+      paddingHorizontal: 10,
+      paddingVertical: 5,
+    },
+    advancePayMiniBtnText: {
+      color: '#C8F23A',
+      fontSize: 10.5,
+      fontWeight: '800',
     },
   });
 };

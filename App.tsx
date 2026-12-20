@@ -1,8 +1,10 @@
 import { Ionicons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { StatusBar } from 'expo-status-bar';
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
+  ActivityIndicator,
+  AppState,
   Image,
   Modal,
   Pressable,
@@ -13,6 +15,7 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
+import { DriverAvatar } from './src/components/DriverAvatar';
 import { CellsScreen } from './src/screens/CellsScreen';
 import { ConnectScreen } from './src/screens/ConnectScreen';
 import { DashboardScreen } from './src/screens/DashboardScreen';
@@ -25,13 +28,16 @@ import { TermsAcceptanceScreen } from './src/screens/TermsAcceptanceScreen';
 import { VehicleScreen } from './src/screens/VehicleScreen';
 import { WalletScreen } from './src/screens/WalletScreen';
 import { getTermsAcceptanceStorageKey } from './src/services/driverSyncService';
+import {
+  type AppUpdateCheckResult,
+  checkForAppUpdate,
+  installAppUpdate,
+} from './src/services/appUpdateService';
 import { BmsProvider, useBms } from './src/store/BmsContext';
 
 const AUTH_STORAGE_KEY = 'jbd_bms_auth_v1';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const SIDEBAR_SCOOTER_IMAGE = require('./assets/scooter-slick-360.png');
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const DEFAULT_USER_IMAGE = require('./assets/user-profile.jpg');
 
 type BottomTabKey = 'home' | 'fleet' | 'wallet' | 'profile' | 'battery';
 type BatterySubTabKey = 'pack' | 'cells' | 'connect' | 'diag' | 'iot';
@@ -87,6 +93,11 @@ const AppShell: React.FC = () => {
   const [batteryTab, setBatteryTab] = useState<BatterySubTabKey>('pack');
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [hideChrome, setHideChrome] = useState(false);
+  const [updateCheck, setUpdateCheck] = useState<AppUpdateCheckResult | null>(null);
+  const [updateDownloading, setUpdateDownloading] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState(0);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [optionalUpdateDismissed, setOptionalUpdateDismissed] = useState(false);
 
   useEffect(() => {
     setHideChrome(false);
@@ -106,6 +117,48 @@ const AppShell: React.FC = () => {
   const hasFault = (basicInfo?.activeProtections.length ?? 0) > 0;
   const displayBatteryId =
     verifiedDeviceId ?? connectedDeviceName ?? connectedDeviceId ?? '';
+
+  const runUpdateCheck = useCallback(async () => {
+    try {
+      const res = await checkForAppUpdate(settings.adminSyncUrl);
+      setUpdateCheck(res);
+      if (res.hasUpdate) {
+        setOptionalUpdateDismissed(false);
+      }
+    } catch {
+      // Ignore offline update check error
+    }
+  }, [settings.adminSyncUrl]);
+
+  useEffect(() => {
+    void runUpdateCheck();
+    const timer = setInterval(() => {
+      void runUpdateCheck();
+    }, 60000);
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        void runUpdateCheck();
+      }
+    });
+    return () => {
+      clearInterval(timer);
+      sub.remove();
+    };
+  }, [runUpdateCheck]);
+
+  const handleStartAppUpdate = async () => {
+    if (!updateCheck?.release?.apkUrl) return;
+    setUpdateDownloading(true);
+    setUpdateProgress(0);
+    setUpdateError(null);
+    const res = await installAppUpdate(updateCheck.release.apkUrl, (pct) => {
+      setUpdateProgress(pct);
+    });
+    setUpdateDownloading(false);
+    if (!res.started && res.error) {
+      setUpdateError(res.error);
+    }
+  };
 
   useEffect(() => {
     (async () => {
@@ -136,9 +189,21 @@ const AppShell: React.FC = () => {
   }, []);
 
   const handleAuthenticated = async (fullPhone: string) => {
+    const prevDigits = settings.ownerPhone.replace(/\D/g, '').slice(-10);
+    const nextDigits = fullPhone.replace(/\D/g, '').slice(-10);
+    const switchedAccount = Boolean(nextDigits && prevDigits !== nextDigits);
+
     setAuthedPhone(fullPhone);
     setActiveTab('home');
-    void updateSettings({ ownerPhone: fullPhone });
+    await updateSettings(
+      switchedAccount
+        ? {
+            ownerPhone: fullPhone,
+            ownerImageUri: '',
+            syncedDriver: null,
+          }
+        : { ownerPhone: fullPhone }
+    );
     void syncDriverFromAdmin(fullPhone);
     void AsyncStorage.setItem(
       AUTH_STORAGE_KEY,
@@ -173,15 +238,130 @@ const AppShell: React.FC = () => {
   const handleLogout = () => {
     setIsAuthenticated(false);
     setTermsAccepted(false);
+    void updateSettings({
+      ownerImageUri: '',
+      syncedDriver: null,
+    });
     void AsyncStorage.removeItem(AUTH_STORAGE_KEY).catch(() => undefined);
   };
 
   if (!authLoaded) {
     return (
       <SafeAreaView
-        style={[styles.safe, { backgroundColor: theme.bg }]}
+        style={[
+          styles.safe,
+          {
+            backgroundColor: '#FFFFFF',
+            alignItems: 'center',
+            justifyContent: 'center',
+          },
+        ]}
         edges={['top', 'bottom']}
-      />
+      >
+        <Image
+          source={require('./assets/splash-icon.png')}
+          style={{ width: 220, height: 73 }}
+          resizeMode="contain"
+        />
+      </SafeAreaView>
+    );
+  }
+
+  // Mandatory Full-Screen White Blocker when Admin publishes a newer version blocking older APKs
+  if (
+    updateCheck?.hasUpdate &&
+    updateCheck.release &&
+    updateCheck.release.mandatory !== false
+  ) {
+    const rel = updateCheck.release;
+    return (
+      <SafeAreaView
+        style={styles.updateBlockerSafe}
+        edges={['top', 'bottom']}
+      >
+        <StatusBar style="dark" />
+        <View style={styles.updateBlockerBody}>
+          <Image
+            source={require('./assets/splash-icon.png')}
+            style={styles.updateBlockerLogo}
+            resizeMode="contain"
+          />
+
+          <View style={styles.updateVersionBadge}>
+            <Ionicons name="cloud-download-outline" size={14} color="#3F6212" />
+            <Text style={styles.updateVersionBadgeText}>
+              New Version Available • v{rel.versionName}
+            </Text>
+          </View>
+
+          <Text style={styles.updateBlockerTitle}>Update Required</Text>
+          <Text style={styles.updateBlockerMsg}>
+            Your new version is available. Please download and install it to continue using Slick Driver.
+          </Text>
+
+          {rel.releaseNotes ? (
+            <View style={styles.updateNotesBox}>
+              <Text style={styles.updateNotesLabel}>What&apos;s New</Text>
+              <Text style={styles.updateNotesText}>{rel.releaseNotes}</Text>
+            </View>
+          ) : null}
+
+          <Text style={styles.updateInstalledLabel}>
+            Current Installed: v{updateCheck.installed.versionName} (Build{' '}
+            {updateCheck.installed.versionCode}) → New: v{rel.versionName} (Build{' '}
+            {rel.versionCode})
+          </Text>
+
+          {updateDownloading ? (
+            <View style={styles.updateProgressWrap}>
+              <View style={styles.updateProgressTrack}>
+                <View
+                  style={[
+                    styles.updateProgressFill,
+                    { width: `${Math.max(4, updateProgress)}%` },
+                  ]}
+                />
+              </View>
+              <Text style={styles.updateProgressText}>
+                Downloading update... {updateProgress}%
+              </Text>
+            </View>
+          ) : null}
+
+          {updateError ? (
+            <View style={styles.updateErrorBox}>
+              <Text style={styles.updateErrorText}>{updateError}</Text>
+            </View>
+          ) : null}
+
+          <TouchableOpacity
+            style={[
+              styles.updateDownloadBtn,
+              updateDownloading && { opacity: 0.7 },
+            ]}
+            disabled={updateDownloading}
+            onPress={() => void handleStartAppUpdate()}
+            activeOpacity={0.85}
+          >
+            {updateDownloading ? (
+              <ActivityIndicator size="small" color="#111827" />
+            ) : (
+              <Ionicons name="download-outline" size={19} color="#111827" />
+            )}
+            <Text style={styles.updateDownloadBtnText}>
+              {updateDownloading ? 'Downloading...' : 'Download & Update Now'}
+            </Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={styles.updateRecheckBtn}
+            onPress={() => void runUpdateCheck()}
+            activeOpacity={0.75}
+          >
+            <Text style={styles.updateRecheckText}>Recheck Update Status</Text>
+          </TouchableOpacity>
+        </View>
+      </SafeAreaView>
     );
   }
 
@@ -223,7 +403,7 @@ const AppShell: React.FC = () => {
       edges={['top', 'bottom']}
     >
       <StatusBar style={isDark ? 'light' : 'dark'} />
-      {activeTab !== 'home' && activeTab !== 'fleet' && !hideChrome ? (
+      {activeTab !== 'home' && activeTab !== 'fleet' && activeTab !== 'profile' && !hideChrome ? (
         <View
           style={[
             styles.topBar,
@@ -233,9 +413,7 @@ const AppShell: React.FC = () => {
           <Text style={[styles.pageHeading, { color: theme.textPrimary }]}>
             {activeTab === 'wallet'
               ? 'Wallet'
-              : activeTab === 'profile'
-                ? 'Profile'
-                : 'Battery'}
+              : 'Battery'}
           </Text>
         </View>
       ) : null}
@@ -446,14 +624,9 @@ const AppShell: React.FC = () => {
             >
               <View style={styles.sidebarUserRow}>
                 <View style={styles.sidebarAvatarCircle}>
-                  <Image
-                    source={
-                      settings.ownerImageUri
-                        ? { uri: settings.ownerImageUri }
-                        : DEFAULT_USER_IMAGE
-                    }
+                  <DriverAvatar
+                    uri={settings.ownerImageUri}
                     style={styles.sidebarAvatarPhoto}
-                    resizeMode="cover"
                   />
                 </View>
                 <View style={styles.sidebarUserMeta}>
@@ -602,71 +775,77 @@ const AppShell: React.FC = () => {
             </View>
 
             {/* Bottom Theme Switcher with Text */}
-            <View style={styles.sidebarFooter}>
-              <View
-                style={[
-                  styles.sidebarDivider,
-                  { backgroundColor: isDark ? '#1F2937' : '#E2E8F0' },
-                ]}
-              />
-              <View
-                style={[
-                  styles.sidebarThemeSwitch,
-                  {
-                    backgroundColor: isDark ? '#141517' : '#F1F5F9',
-                  },
-                ]}
-              >
-                <TouchableOpacity
-                  style={[
-                    styles.sidebarThemeBtn,
-                    !isDark && styles.sidebarThemeBtnActive,
-                  ]}
-                  onPress={() => void updateSettings({ themeMode: 'light' })}
-                  activeOpacity={0.85}
-                >
-                  <Ionicons
-                    name="sunny-outline"
-                    size={16}
-                    color={!isDark ? '#111827' : theme.textSecondary}
-                  />
-                  <Text
-                    style={[
-                      styles.sidebarThemeText,
-                      {
-                        color: !isDark ? '#111827' : theme.textSecondary,
-                      },
-                    ]}
-                  >
-                    White
-                  </Text>
-                </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
 
-                <TouchableOpacity
-                  style={[
-                    styles.sidebarThemeBtn,
-                    isDark && styles.sidebarThemeBtnActive,
-                  ]}
-                  onPress={() => void updateSettings({ themeMode: 'dark' })}
-                  activeOpacity={0.85}
-                >
-                  <Ionicons
-                    name="moon-outline"
-                    size={16}
-                    color={isDark ? '#111827' : theme.textSecondary}
-                  />
-                  <Text
+      {/* Optional In-App Update Modal (when Admin publishes with mandatory = false) */}
+      <Modal
+        visible={Boolean(
+          updateCheck?.hasUpdate &&
+            updateCheck.release &&
+            updateCheck.release.mandatory === false &&
+            !optionalUpdateDismissed
+        )}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setOptionalUpdateDismissed(true)}
+      >
+        <View style={styles.modalBackdropOverlay}>
+          <View style={styles.optionalUpdateCard}>
+            <View style={styles.updateVersionBadge}>
+              <Ionicons name="sparkles-outline" size={14} color="#3F6212" />
+              <Text style={styles.updateVersionBadgeText}>
+                Update Available • v{updateCheck?.release?.versionName}
+              </Text>
+            </View>
+            <Text style={styles.optionalUpdateTitle}>
+              New Slick Driver Update Ready
+            </Text>
+            <Text style={styles.optionalUpdateBody}>
+              {updateCheck?.release?.releaseNotes ||
+                'A newer version of Slick Driver is available. Update directly without uninstalling.'}
+            </Text>
+
+            {updateDownloading ? (
+              <View style={styles.updateProgressWrap}>
+                <View style={styles.updateProgressTrack}>
+                  <View
                     style={[
-                      styles.sidebarThemeText,
-                      {
-                        color: isDark ? '#111827' : theme.textSecondary,
-                      },
+                      styles.updateProgressFill,
+                      { width: `${Math.max(4, updateProgress)}%` },
                     ]}
-                  >
-                    Black
-                  </Text>
-                </TouchableOpacity>
+                  />
+                </View>
+                <Text style={styles.updateProgressText}>
+                  Downloading update... {updateProgress}%
+                </Text>
               </View>
+            ) : null}
+
+            {updateError ? (
+              <View style={styles.updateErrorBox}>
+                <Text style={styles.updateErrorText}>{updateError}</Text>
+              </View>
+            ) : null}
+
+            <View style={styles.optionalUpdateBtns}>
+              <TouchableOpacity
+                style={styles.optionalLaterBtn}
+                onPress={() => setOptionalUpdateDismissed(true)}
+                disabled={updateDownloading}
+              >
+                <Text style={styles.optionalLaterText}>Later</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.optionalNowBtn}
+                onPress={() => void handleStartAppUpdate()}
+                disabled={updateDownloading}
+              >
+                <Text style={styles.optionalNowText}>
+                  {updateDownloading ? `${updateProgress}%` : 'Update Now'}
+                </Text>
+              </TouchableOpacity>
             </View>
           </View>
         </View>
@@ -921,5 +1100,190 @@ const styles = StyleSheet.create({
   sidebarThemeText: {
     fontSize: 12,
     fontWeight: '700',
+  },
+  updateBlockerSafe: {
+    flex: 1,
+    backgroundColor: '#FFFFFF',
+  },
+  updateBlockerBody: {
+    flex: 1,
+    backgroundColor: '#FFFFFF',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 28,
+    gap: 14,
+  },
+  updateBlockerLogo: {
+    width: 190,
+    height: 64,
+    marginBottom: 8,
+  },
+  updateVersionBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: '#ECFCCB',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 999,
+  },
+  updateVersionBadgeText: {
+    color: '#3F6212',
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  updateBlockerTitle: {
+    color: '#0F172A',
+    fontSize: 24,
+    fontWeight: '800',
+    textAlign: 'center',
+  },
+  updateBlockerMsg: {
+    color: '#475569',
+    fontSize: 14,
+    lineHeight: 21,
+    textAlign: 'center',
+    maxWidth: 320,
+  },
+  updateNotesBox: {
+    width: '100%',
+    borderRadius: 16,
+    backgroundColor: '#F8FAFC',
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    padding: 14,
+    gap: 4,
+  },
+  updateNotesLabel: {
+    color: '#64748B',
+    fontSize: 11,
+    fontWeight: '800',
+    textTransform: 'uppercase',
+  },
+  updateNotesText: {
+    color: '#1E293B',
+    fontSize: 13,
+    lineHeight: 19,
+  },
+  updateInstalledLabel: {
+    color: '#64748B',
+    fontSize: 11.5,
+    fontWeight: '600',
+    textAlign: 'center',
+  },
+  updateProgressWrap: {
+    width: '100%',
+    gap: 6,
+  },
+  updateProgressTrack: {
+    width: '100%',
+    height: 8,
+    borderRadius: 999,
+    backgroundColor: '#E2E8F0',
+    overflow: 'hidden',
+  },
+  updateProgressFill: {
+    height: '100%',
+    backgroundColor: '#84CC16',
+    borderRadius: 999,
+  },
+  updateProgressText: {
+    color: '#3F6212',
+    fontSize: 12,
+    fontWeight: '700',
+    textAlign: 'center',
+  },
+  updateErrorBox: {
+    width: '100%',
+    borderRadius: 12,
+    backgroundColor: '#FEF2F2',
+    borderWidth: 1,
+    borderColor: '#FECACA',
+    padding: 10,
+  },
+  updateErrorText: {
+    color: '#B91C1C',
+    fontSize: 12,
+    fontWeight: '600',
+    textAlign: 'center',
+    lineHeight: 17,
+  },
+  updateDownloadBtn: {
+    width: '100%',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    backgroundColor: '#C8F23A',
+    paddingVertical: 15,
+    borderRadius: 16,
+    marginTop: 4,
+  },
+  updateDownloadBtnText: {
+    color: '#111827',
+    fontSize: 15,
+    fontWeight: '800',
+  },
+  updateRecheckBtn: {
+    paddingVertical: 8,
+    paddingHorizontal: 14,
+  },
+  updateRecheckText: {
+    color: '#64748B',
+    fontSize: 12.5,
+    fontWeight: '700',
+  },
+  modalBackdropOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.55)',
+    justifyContent: 'center',
+    padding: 22,
+  },
+  optionalUpdateCard: {
+    backgroundColor: '#FFFFFF',
+    borderRadius: 22,
+    padding: 20,
+    gap: 12,
+    alignItems: 'flex-start',
+  },
+  optionalUpdateTitle: {
+    color: '#0F172A',
+    fontSize: 18,
+    fontWeight: '800',
+  },
+  optionalUpdateBody: {
+    color: '#475569',
+    fontSize: 13.5,
+    lineHeight: 20,
+  },
+  optionalUpdateBtns: {
+    width: '100%',
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 4,
+  },
+  optionalLaterBtn: {
+    flex: 1,
+    borderRadius: 14,
+    backgroundColor: '#F1F5F9',
+    paddingVertical: 12,
+    alignItems: 'center',
+  },
+  optionalLaterText: {
+    color: '#334155',
+    fontSize: 13.5,
+    fontWeight: '700',
+  },
+  optionalNowBtn: {
+    flex: 1.4,
+    borderRadius: 14,
+    backgroundColor: '#C8F23A',
+    paddingVertical: 12,
+    alignItems: 'center',
+  },
+  optionalNowText: {
+    color: '#111827',
+    fontSize: 13.5,
+    fontWeight: '800',
   },
 });

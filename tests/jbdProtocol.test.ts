@@ -221,11 +221,11 @@ describe('Vehicle Range Estimation', () => {
     expect(calculateEstimatedRangeKm(100)).toBe(95);
     expect(calculateEstimatedRangeKm(50)).toBe(47.5);
     expect(calculateEstimatedRangeKm(0)).toBe(0);
-    expect(calculateModeRangeKm(100, 'economy')).toBe(95);
-    expect(calculateModeRangeKm(50, 'economy')).toBe(47.5);
-    expect(calculateModeRangeKm(100, 'ride')).toBe(80);
-    expect(calculateModeRangeKm(50, 'ride')).toBe(40);
-    expect(calculateModeRangeKm(100, 'sports')).toBe(72);
-    expect(calculateModeRangeKm(50, 'sports')).toBe(36);
+    expect(calculateModeRangeKm(100, 'economy')).toBe(110);
+    expect(calculateModeRangeKm(50, 'economy')).toBe(55);
+    expect(calculateModeRangeKm(100, 'ride')).toBe(95);
+    expect(calculateModeRangeKm(50, 'ride')).toBe(47.5);
+    expect(calculateModeRangeKm(100, 'sports')).toBe(80);
+    expect(calculateModeRangeKm(50, 'sports')).toBe(40);
   });
 });

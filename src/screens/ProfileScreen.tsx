@@ -16,6 +16,17 @@ import {
 } from 'react-native';
 import { DriverRequestItem } from '../protocol/types';
 import {
+  IssueTicketFormPage,
+  IssueTicketsListPage,
+} from '../components/IssueTicketPages';
+import { ZoneMapView } from '../components/ZoneMapView';
+import {
+  checkForAppUpdate,
+  getInstalledAppVersion,
+  installAppUpdate,
+  type InstalledAppVersion,
+} from '../services/appUpdateService';
+import {
   DEFAULT_DRIVER_TERMS,
   fetchDriverRequests,
   fetchTermsAndConditions,
@@ -23,11 +34,9 @@ import {
   submitDriverRequest,
   TermsContent,
 } from '../services/driverSyncService';
+import { DriverAvatar } from '../components/DriverAvatar';
 import { useBms } from '../store/BmsContext';
 import { ThemePalette } from '../theme/colors';
-
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const DEFAULT_USER_IMAGE = require('../../assets/user-profile.jpg');
 
 const SUPPORT_WHATSAPP_DIGITS = '918637618642';
 const REQUESTS_STORAGE_KEY = 'slick_driver_requests_v1';
@@ -105,13 +114,65 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
   const storageKey = `${REQUESTS_STORAGE_KEY}_${(settings.ownerPhone || 'default').replace(/\D/g, '')}`;
 
   const [pageView, setPageView] = useState<
-    'main' | 'service' | 'serviceForm' | 'leave' | 'leaveForm' | 'terms'
+    | 'main'
+    | 'service'
+    | 'serviceForm'
+    | 'leave'
+    | 'leaveForm'
+    | 'issue'
+    | 'issueForm'
+    | 'terms'
+    | 'zone'
   >('main');
   const [requestsLoading, setRequestsLoading] = useState(false);
   const [submittingRequest, setSubmittingRequest] = useState(false);
   const [termsData, setTermsData] = useState<TermsContent>(DEFAULT_DRIVER_TERMS);
   const [termsLoading, setTermsLoading] = useState(false);
   const [termsAcceptedAt, setTermsAcceptedAt] = useState<string | null>(null);
+  const [installedVer, setInstalledVer] = useState<InstalledAppVersion>({
+    versionCode: 1,
+    versionName: '1.0.0',
+  });
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    void getInstalledAppVersion().then((v) => {
+      if (active) setInstalledVer(v);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleManualUpdateCheck = async () => {
+    setCheckingUpdate(true);
+    try {
+      const res = await checkForAppUpdate(settings.adminSyncUrl);
+      setInstalledVer(res.installed);
+      if (res.hasUpdate && res.release) {
+        const upRes = await installAppUpdate(res.release.apkUrl);
+        if (!upRes.started && upRes.error) {
+          setConfirmPopup({
+            title: `Update v${res.release.versionName} Ready`,
+            message: upRes.error,
+          });
+        }
+      } else {
+        setConfirmPopup({
+          title: 'App is Up to Date',
+          message: `You are running the latest version of Slick Driver (v${res.installed.versionName} • Build ${res.installed.versionCode}).`,
+        });
+      }
+    } catch {
+      setConfirmPopup({
+        title: 'Unable to Check Updates',
+        message: 'Check your internet connection and try again.',
+      });
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
 
   useEffect(() => {
     onSubPageChange?.(pageView !== 'main');
@@ -224,7 +285,7 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
   }, [syncRequestsFromServer]);
 
   useEffect(() => {
-    if (pageView === 'service' || pageView === 'leave') {
+    if (pageView === 'service' || pageView === 'leave' || pageView === 'issue') {
       void syncRequestsFromServer();
     }
   }, [pageView, syncRequestsFromServer]);
@@ -285,6 +346,59 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
     setConfirmPopup({
       title: 'Service Request Submitted',
       message: 'Our team will contact you soon.',
+    });
+  };
+
+  const handleSubmitIssue = async (data: {
+    title: string;
+    details?: string;
+    issuePhotoUrl?: string;
+    voiceNoteUrl?: string;
+    voiceDurationSec?: number;
+  }) => {
+    setSubmittingRequest(true);
+    const createdAt = new Date().toISOString();
+    const id = `iss-${Date.now()}`;
+    const localItem: DriverRequestItem = {
+      id,
+      kind: 'issue',
+      title: data.title,
+      details: data.details,
+      issuePhotoUrl: data.issuePhotoUrl,
+      voiceNoteUrl: data.voiceNoteUrl,
+      voiceDurationSec: data.voiceDurationSec,
+      status: 'Pending',
+      createdAt,
+    };
+    await persistRequest(localItem);
+    const savedRemote = await submitDriverRequest(
+      {
+        id,
+        kind: 'issue',
+        driverId: synced?.driverUuid,
+        slickDriverId: synced?.driverId,
+        driverName: displayName,
+        driverPhone: displayPhone,
+        driverEmail: synced?.email,
+        vehicleRegNo:
+          synced?.assignedVehicle?.registrationNumber || settings.vehiclePlate,
+        title: data.title,
+        details: data.details,
+        issuePhotoUrl: data.issuePhotoUrl,
+        voiceNoteUrl: data.voiceNoteUrl,
+        voiceDurationSec: data.voiceDurationSec,
+        createdAt,
+      },
+      settings.adminSyncUrl
+    );
+    if (savedRemote) {
+      await persistRequest(savedRemote);
+    }
+    setSubmittingRequest(false);
+    setPageView('issue');
+    setConfirmPopup({
+      title: 'Issue Ticket Submitted',
+      message: 'Our team will review your issue and schedule a service visit if needed.',
     });
   };
 
@@ -367,8 +481,13 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
     () => requests.filter((r) => r.kind === 'leave'),
     [requests]
   );
+  const issueList = useMemo(
+    () => requests.filter((r) => r.kind === 'issue'),
+    [requests]
+  );
   const serviceCount = serviceList.length;
   const leaveCount = leaveList.length;
+  const issueCount = issueList.length;
 
   const renderRequestCard = (item: DriverRequestItem) => {
     const badge = getStatusBadgeStyle(item.status);
@@ -450,6 +569,34 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
       text: isDark ? '#FBBF24' : '#B45309',
     };
   };
+
+  // ============================================================================
+  // SUB-PAGE 1C: ISSUE TICKETS LIST & CREATION FORM
+  // ============================================================================
+  if (pageView === 'issue') {
+    return (
+      <IssueTicketsListPage
+        items={issueList}
+        loading={requestsLoading}
+        theme={theme}
+        isDark={isDark}
+        onBack={() => setPageView('main')}
+        onNewIssue={() => setPageView('issueForm')}
+      />
+    );
+  }
+
+  if (pageView === 'issueForm') {
+    return (
+      <IssueTicketFormPage
+        theme={theme}
+        isDark={isDark}
+        submitting={submittingRequest}
+        onBack={() => setPageView('issue')}
+        onSubmit={handleSubmitIssue}
+      />
+    );
+  }
 
   // ============================================================================
   // SUB-PAGE 1A: SERVICE REQUESTS LIST + CTA TO REQUEST NEW PAGE
@@ -986,72 +1133,175 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
   }
 
   // ============================================================================
+  // SUB-PAGE 4: ASSIGNED OPERATING ZONE (Selected PIN Highlighted, Rest Grey)
+  // ============================================================================
+  if (pageView === 'zone') {
+    const assignedZones =
+      synced?.assignedZones && synced.assignedZones.length > 0
+        ? synced.assignedZones
+        : synced?.assignedZone
+          ? [synced.assignedZone]
+          : [];
+    const allPins = Array.from(
+      new Set(assignedZones.flatMap((z) => z.pincodes || []))
+    );
+    return (
+      <View style={styles.screen}>
+        <View style={styles.subHeaderBar}>
+          <TouchableOpacity
+            style={styles.backBtn}
+            onPress={() => setPageView('main')}
+            activeOpacity={0.8}
+          >
+            <Ionicons name="arrow-back" size={20} color={theme.textPrimary} />
+          </TouchableOpacity>
+          <Text style={styles.subHeaderTitle}>Operating Zone</Text>
+          <View style={styles.backBtnSpacer} />
+        </View>
+
+        <ScrollView
+          style={styles.screen}
+          contentContainerStyle={styles.content}
+          showsVerticalScrollIndicator={false}
+        >
+          {assignedZones.length > 0 ? (
+            <>
+              <View style={styles.card}>
+                <View style={styles.zoneHeaderRow}>
+                  <View style={styles.actionIconBox}>
+                    <Ionicons
+                      name="map-outline"
+                      size={19}
+                      color={theme.textPrimary}
+                    />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.zoneNameText}>
+                      {assignedZones.map((z) => z.name).join(', ')}
+                    </Text>
+                    <Text style={styles.actionSub}>
+                      {assignedZones
+                        .map((z) =>
+                          [z.code, z.city, z.state].filter(Boolean).join(' • ')
+                        )
+                        .filter(Boolean)
+                        .join('  |  ')}
+                    </Text>
+                  </View>
+                  <View
+                    style={[
+                      styles.reqStatusPill,
+                      {
+                        backgroundColor: isDark ? '#14331D' : '#DCFCE7',
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.reqStatusText,
+                        { color: isDark ? '#4ADE80' : '#15803D' },
+                      ]}
+                    >
+                      {assignedZones.some((z) => z.isActive) ? 'ACTIVE' : 'INACTIVE'}
+                    </Text>
+                  </View>
+                </View>
+
+                <View style={styles.zonePinChipsRow}>
+                  {allPins.map((pin) => (
+                    <View key={pin} style={styles.zonePinChip}>
+                      <Ionicons name="location" size={12} color="#111827" />
+                      <Text style={styles.zonePinChipText}>PIN {pin}</Text>
+                    </View>
+                  ))}
+                </View>
+              </View>
+
+              <View style={styles.card}>
+                <Text style={styles.termsContentTitle}>Zone Boundary Map</Text>
+                <Text style={styles.zoneMapHint}>
+                  Clear highlighted area shows your allowed riding PIN codes. Grey shaded regions lie outside your assigned zones.
+                </Text>
+                <ZoneMapView zones={assignedZones} isDark={isDark} height={380} />
+              </View>
+            </>
+          ) : (
+            <View style={styles.card}>
+              <Text style={styles.zoneNameText}>No Zone Assigned Yet</Text>
+              <Text style={styles.actionSub}>
+                Your operating PIN code zone has not been assigned by Slick Admin yet. Contact support if you need a riding zone enabled.
+              </Text>
+            </View>
+          )}
+        </ScrollView>
+      </View>
+    );
+  }
+
+  // ============================================================================
   // MAIN PROFILE VIEW (Read-Only Basic Details + Actions + Requests + Support)
   // ============================================================================
   return (
     <View style={styles.screen}>
+      {/* 1. FIXED TOP SINGLE CARD: Profile Title + Read-Only Driver Info */}
+      <View style={styles.fixedProfileCard}>
+        <Text style={styles.fixedPageHeading}>Profile</Text>
+        <View style={styles.heroTopRow}>
+          <View style={styles.avatarRing}>
+            <DriverAvatar
+              uri={settings.ownerImageUri}
+              style={styles.avatarPhoto}
+            />
+          </View>
+
+          <View style={styles.heroMeta}>
+            <View style={styles.nameRow}>
+              <Text style={styles.ownerName} numberOfLines={1}>
+                {displayName}
+              </Text>
+              {synced?.driverId ? (
+                <View style={styles.driverIdBadge}>
+                  <Text style={styles.driverIdText}>{synced.driverId}</Text>
+                </View>
+              ) : null}
+            </View>
+
+            <View style={styles.subMetaRow}>
+              <Ionicons
+                name="call-outline"
+                size={13}
+                color={theme.textSecondary}
+              />
+              <Text style={styles.ownerSub} numberOfLines={1}>
+                {displayPhone}
+              </Text>
+              {isPhoneVerified ? (
+                <View style={styles.verifiedBadge}>
+                  <Ionicons name="checkmark-circle" size={11} color="#15803D" />
+                  <Text style={styles.verifiedBadgeText}>Verified</Text>
+                </View>
+              ) : null}
+            </View>
+
+            <View style={styles.subMetaRow}>
+              <Ionicons
+                name="mail-outline"
+                size={13}
+                color={theme.textSecondary}
+              />
+              <Text style={styles.ownerSub} numberOfLines={1}>
+                {displayEmail}
+              </Text>
+            </View>
+          </View>
+        </View>
+      </View>
+
       <ScrollView
         style={styles.screen}
         contentContainerStyle={styles.content}
         showsVerticalScrollIndicator={false}
       >
-        {/* 1. READ-ONLY DRIVER INFO (Name, Verified Mobile Number, Email) */}
-        <View style={styles.heroCard}>
-          <View style={styles.heroTopRow}>
-            <View style={styles.avatarRing}>
-              <Image
-                source={
-                  settings.ownerImageUri
-                    ? { uri: settings.ownerImageUri }
-                    : DEFAULT_USER_IMAGE
-                }
-                style={styles.avatarPhoto}
-                resizeMode="cover"
-              />
-            </View>
-
-            <View style={styles.heroMeta}>
-              <View style={styles.nameRow}>
-                <Text style={styles.ownerName} numberOfLines={1}>
-                  {displayName}
-                </Text>
-                {synced?.driverId ? (
-                  <View style={styles.driverIdBadge}>
-                    <Text style={styles.driverIdText}>{synced.driverId}</Text>
-                  </View>
-                ) : null}
-              </View>
-
-              <View style={styles.subMetaRow}>
-                <Ionicons
-                  name="call-outline"
-                  size={13}
-                  color={theme.textSecondary}
-                />
-                <Text style={styles.ownerSub} numberOfLines={1}>
-                  {displayPhone}
-                </Text>
-                {isPhoneVerified ? (
-                  <View style={styles.verifiedBadge}>
-                    <Ionicons name="checkmark-circle" size={11} color="#15803D" />
-                    <Text style={styles.verifiedBadgeText}>Verified</Text>
-                  </View>
-                ) : null}
-              </View>
-
-              <View style={styles.subMetaRow}>
-                <Ionicons
-                  name="mail-outline"
-                  size={13}
-                  color={theme.textSecondary}
-                />
-                <Text style={styles.ownerSub} numberOfLines={1}>
-                  {displayEmail}
-                </Text>
-              </View>
-            </View>
-          </View>
-        </View>
 
         {/* 2. SECURITY DEPOSIT CARD (Above Service Requests) */}
         <View style={styles.depositCard}>
@@ -1127,6 +1377,72 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
                 : 'Security deposit payment is pending.'}
           </Text>
         </View>
+
+        {/* Operating Zone Card (Above Request Service) */}
+        <TouchableOpacity
+          style={styles.actionCard}
+          onPress={() => setPageView('zone')}
+          activeOpacity={0.85}
+        >
+          <View style={styles.actionIconBox}>
+            <Ionicons
+              name="map-outline"
+              size={19}
+              color={theme.textPrimary}
+            />
+          </View>
+          <View style={styles.actionCopy}>
+            <Text style={styles.actionTitle}>Operating Zone</Text>
+            <Text style={styles.actionSub} numberOfLines={1}>
+              {(() => {
+                const list =
+                  synced?.assignedZones && synced.assignedZones.length > 0
+                    ? synced.assignedZones
+                    : synced?.assignedZone
+                      ? [synced.assignedZone]
+                      : [];
+                if (list.length === 0) {
+                  return 'Not assigned yet • Tap to view zone map';
+                }
+                const pins = Array.from(new Set(list.flatMap((z) => z.pincodes || [])));
+                return `${list.map((z) => z.name).join(', ')} • PIN ${pins.join(', ')}`;
+              })()}
+            </Text>
+          </View>
+          <Ionicons
+            name="chevron-forward"
+            size={18}
+            color={theme.textSecondary}
+          />
+        </TouchableOpacity>
+
+        {/* Report an Issue Ticket Card */}
+        <TouchableOpacity
+          style={styles.actionCard}
+          onPress={() => setPageView('issue')}
+          activeOpacity={0.85}
+        >
+          <View style={styles.actionIconBox}>
+            <Ionicons
+              name="warning-outline"
+              size={19}
+              color={theme.textPrimary}
+            />
+          </View>
+          <View style={styles.actionCopy}>
+            <Text style={styles.actionTitle}>Report an Issue</Text>
+            <Text style={styles.actionSub}>
+              {issueCount > 0
+                ? `${issueCount} ticket${issueCount === 1 ? '' : 's'} • View status or raise new`
+                : 'Attach photo, describe problem or record voice'}
+            </Text>
+          </View>
+          <Ionicons
+            name="chevron-forward"
+            size={18}
+            color={theme.textSecondary}
+          />
+        </TouchableOpacity>
 
         {/* 3. REQUEST ACTIONS: Service Requests & Leave Requests (Lists live inside each page) */}
         <TouchableOpacity
@@ -1233,52 +1549,38 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
           />
         </TouchableOpacity>
 
-        {/* 5. APPEARANCE (Dark / Light Mode) */}
-        <View style={styles.card}>
-          <View style={styles.sectionHeader}>
-            <View style={styles.sectionIconBox}>
-              <Ionicons
-                name={isDark ? 'moon-outline' : 'sunny-outline'}
-                size={15}
-                color={theme.textPrimary}
-              />
-            </View>
-            <Text style={styles.sectionTitle}>Appearance</Text>
+        {/* APP UPDATES */}
+        <TouchableOpacity
+          style={styles.actionCard}
+          onPress={() => void handleManualUpdateCheck()}
+          activeOpacity={0.85}
+          disabled={checkingUpdate}
+        >
+          <View style={styles.actionIconBox}>
+            <Ionicons
+              name="cloud-download-outline"
+              size={19}
+              color={theme.textPrimary}
+            />
           </View>
-
-          <View style={styles.themeTrack}>
-            {(
-              [
-                { key: 'dark', label: 'Dark Mode', icon: 'moon' },
-                { key: 'light', label: 'Light Mode', icon: 'sunny' },
-              ] as const
-            ).map((item) => {
-              const active = settings.themeMode === item.key;
-              return (
-                <TouchableOpacity
-                  key={item.key}
-                  style={[styles.themePill, active && styles.themePillActive]}
-                  onPress={() => void updateSettings({ themeMode: item.key })}
-                  activeOpacity={0.85}
-                >
-                  <Ionicons
-                    name={item.icon}
-                    size={14}
-                    color={active ? '#111827' : theme.textSecondary}
-                  />
-                  <Text
-                    style={[
-                      styles.themePillText,
-                      active && styles.themePillTextActive,
-                    ]}
-                  >
-                    {item.label}
-                  </Text>
-                </TouchableOpacity>
-              );
-            })}
+          <View style={styles.actionCopy}>
+            <Text style={styles.actionTitle}>App Updates</Text>
+            <Text style={styles.actionSub}>
+              {checkingUpdate
+                ? 'Checking for newer version...'
+                : `v${installedVer.versionName} (Build ${installedVer.versionCode}) • Check for update`}
+            </Text>
           </View>
-        </View>
+          {checkingUpdate ? (
+            <ActivityIndicator size="small" color={theme.textPrimary} />
+          ) : (
+            <Ionicons
+              name="chevron-forward"
+              size={18}
+              color={theme.textSecondary}
+            />
+          )}
+        </TouchableOpacity>
 
         {/* 6. LOG OUT */}
         {onLogout ? (
@@ -1287,7 +1589,11 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
             onPress={onLogout}
             activeOpacity={0.85}
           >
-            <Ionicons name="log-out-outline" size={18} color={theme.redText} />
+            <Ionicons
+              name="log-out-outline"
+              size={17}
+              color={theme.textSecondary}
+            />
             <Text style={styles.logoutBtnText}>Log Out / Switch Number</Text>
           </TouchableOpacity>
         ) : null}
@@ -1339,6 +1645,21 @@ const createStyles = (theme: ThemePalette, isDark: boolean) => {
       padding: 14,
       gap: 12,
       paddingBottom: 32,
+    },
+    fixedProfileCard: {
+      backgroundColor: cardBg,
+      paddingHorizontal: 18,
+      paddingTop: 10,
+      paddingBottom: 16,
+      borderRadius: 0,
+      borderBottomWidth: 0,
+      gap: 12,
+    },
+    fixedPageHeading: {
+      color: theme.textPrimary,
+      fontSize: 26,
+      fontWeight: '800',
+      letterSpacing: -0.4,
     },
     heroCard: {
       backgroundColor: cardBg,
@@ -1597,16 +1918,16 @@ const createStyles = (theme: ThemePalette, isDark: boolean) => {
     logoutBtn: {
       flexDirection: 'row',
       alignItems: 'center',
-      justifyContent: 'center',
+      justifyContent: 'flex-start',
+      alignSelf: 'flex-start',
       gap: 8,
-      backgroundColor: theme.redSoft,
-      borderRadius: 16,
-      paddingVertical: 14,
+      paddingVertical: 10,
+      paddingHorizontal: 4,
     },
     logoutBtnText: {
-      color: theme.redText,
+      color: theme.textSecondary,
       fontSize: 14,
-      fontWeight: '700',
+      fontWeight: '600',
     },
     // Sub-page headers & forms
     subHeaderBar: {
@@ -1902,6 +2223,42 @@ const createStyles = (theme: ThemePalette, isDark: boolean) => {
       color: theme.textPrimary,
       fontSize: 12.5,
       fontWeight: '600',
+    },
+    zoneHeaderRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 12,
+    },
+    zoneNameText: {
+      color: theme.textPrimary,
+      fontSize: 16,
+      fontWeight: '800',
+    },
+    zonePinChipsRow: {
+      flexDirection: 'row',
+      flexWrap: 'wrap',
+      gap: 8,
+      marginTop: 6,
+    },
+    zonePinChip: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 4,
+      backgroundColor: '#C8F23A',
+      paddingHorizontal: 10,
+      paddingVertical: 5,
+      borderRadius: 999,
+    },
+    zonePinChipText: {
+      color: '#111827',
+      fontSize: 11.5,
+      fontWeight: '800',
+    },
+    zoneMapHint: {
+      color: theme.textSecondary,
+      fontSize: 12,
+      lineHeight: 17,
+      marginBottom: 8,
     },
   });
 };

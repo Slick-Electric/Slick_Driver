@@ -62,7 +62,7 @@ export const SettingsScreen: React.FC = () => {
           onChangeText={(endpointUrl) =>
             void updateSettings({ iot: { ...settings.iot, endpointUrl } })
           }
-          placeholder="http://192.168.1.100:4000/api/telemetry"
+          placeholder="https://your-iot-server.example.com/api/telemetry"
           placeholderTextColor={theme.textMuted}
           autoCapitalize="none"
           keyboardType="url"

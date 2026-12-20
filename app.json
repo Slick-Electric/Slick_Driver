@@ -2,7 +2,7 @@
   "expo": {
     "name": "Slick Driver",
     "slug": "slick-driver",
-    "version": "1.0.0",
+    "version": "1.0.3",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
@@ -17,8 +17,9 @@
     },
     "android": {
       "package": "com.iot.jbdbmsapp",
+      "versionCode": 4,
       "adaptiveIcon": {
-        "backgroundColor": "#0B0C0E",
+        "backgroundColor": "#D1F049",
         "foregroundImage": "./assets/android-icon-foreground.png"
       },
       "permissions": [

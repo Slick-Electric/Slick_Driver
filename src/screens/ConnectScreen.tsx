@@ -134,7 +134,7 @@ export const ConnectScreen: React.FC<ConnectScreenProps> = ({
           ) : (
             <Text style={styles.warnText}>
               {webBleReason ??
-                'Web Bluetooth unavailable. Open http://localhost:8081 in Google Chrome.'}
+                'Web Bluetooth unavailable. Open this app over HTTPS in Google Chrome.'}
             </Text>
           )}
         </View>

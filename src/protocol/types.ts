@@ -228,6 +228,7 @@ export interface SyncedDriverInfo {
   applicationId?: string;
   applicationStatus?: string;
   email?: string;
+  profilePhotoUrl?: string;
   otpVerified?: boolean;
   depositStatus?: string;
   depositAmountInr?: number;
@@ -245,6 +246,10 @@ export interface SyncedDriverInfo {
   assignedVehicle?: SyncedVehicleDetails | null;
   assignedBattery?: SyncedBatteryDetails | null;
   assignedCharger?: SyncedChargerDetails | null;
+  assignedZoneId?: string;
+  assignedZone?: SyncedZoneInfo | null;
+  assignedZoneIds?: string[];
+  assignedZones?: SyncedZoneInfo[];
   subscription?: DriverSubscriptionInfo | null;
   kycSummary?: {
     verified: number;
@@ -256,11 +261,36 @@ export interface SyncedDriverInfo {
   lastSyncedAt?: string;
 }
 
-export type DriverRequestKind = 'service' | 'leave';
+export interface ZonePinArea {
+  pinCode: string;
+  city: string;
+  state: string;
+  centerLat: number;
+  centerLng: number;
+  polygons: number[][][];
+}
+
+export interface SyncedZoneInfo {
+  id: string;
+  code: string;
+  name: string;
+  city?: string;
+  state?: string;
+  pincodes: string[];
+  areas: ZonePinArea[];
+  centerLat: number;
+  centerLng: number;
+  isActive: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export type DriverRequestKind = 'service' | 'leave' | 'issue';
 export type DriverRequestStatus =
   | 'Pending'
-  | 'In Progress'
   | 'Approved'
+  | 'Scheduled'
+  | 'In Progress'
   | 'Completed'
   | 'Rejected';
 
@@ -277,6 +307,15 @@ export interface DriverRequestItem {
   details?: string;
   fromDate?: string;
   toDate?: string;
+  issuePhotoUrl?: string;
+  issuePhotoPath?: string;
+  voiceNoteUrl?: string;
+  voiceNotePath?: string;
+  voiceDurationSec?: number;
+  scheduledDate?: string;
+  scheduledTime?: string;
+  assignedAgentName?: string;
+  assignedAgentPhone?: string;
   status: DriverRequestStatus;
   adminNote?: string;
   reviewedAt?: string;

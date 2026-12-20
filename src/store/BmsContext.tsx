@@ -59,6 +59,7 @@ import {
   DEFAULT_ADMIN_SYNC_URL,
   DriverSyncResponse,
   fetchDriverFromSlickAdmin,
+  isLocalOrLanUrl,
   pushDriverToSlickAdmin,
   submitDriverSubscriptionPayment,
 } from '../services/driverSyncService';
@@ -94,10 +95,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   syncedDriver: null,
   iot: {
     enabled: false,
-    endpointUrl:
-      Platform.OS === 'web'
-        ? 'http://localhost:4000/api/telemetry'
-        : 'http://10.178.187.66:4000/api/telemetry',
+    endpointUrl: '',
     apiKey: '',
     uploadIntervalSec: 10,
   },
@@ -252,12 +250,22 @@ export const BmsProvider: React.FC<{ children: React.ReactNode }> = ({
             ...DEFAULT_SETTINGS,
             ...parsed,
             fullRangeKm: FULL_CHARGE_RANGE_KM,
+            adminSyncUrl:
+              !parsed.adminSyncUrl ||
+              (Platform.OS !== 'web' && isLocalOrLanUrl(parsed.adminSyncUrl))
+                ? DEFAULT_ADMIN_SYNC_URL
+                : parsed.adminSyncUrl,
             iot: {
               ...DEFAULT_SETTINGS.iot,
               ...(parsed.iot ?? {}),
+              endpointUrl:
+                Platform.OS !== 'web' &&
+                isLocalOrLanUrl(parsed.iot?.endpointUrl)
+                  ? ''
+                  : (parsed.iot?.endpointUrl ?? DEFAULT_SETTINGS.iot.endpointUrl),
             },
           };
-          if (migratedLight !== '1') {
+          if (merged.themeMode !== 'light' || migratedLight !== '1') {
             merged.themeMode = 'light';
             await AsyncStorage.setItem(
               SETTINGS_STORAGE_KEY,
@@ -1034,6 +1042,7 @@ export const BmsProvider: React.FC<{ children: React.ReactNode }> = ({
           applicationId: res.applicationId,
           applicationStatus: res.applicationStatus,
           email: res.email,
+          profilePhotoUrl: res.profilePhotoUrl || '',
           otpVerified: res.otpVerified,
           depositStatus: res.depositStatus,
           depositAmountInr: res.depositAmountInr,
@@ -1051,6 +1060,18 @@ export const BmsProvider: React.FC<{ children: React.ReactNode }> = ({
           assignedVehicle: res.assignedVehicle || null,
           assignedBattery: res.assignedBattery || null,
           assignedCharger: res.assignedCharger || null,
+          assignedZoneId: res.assignedZone?.id || res.assignedZoneId,
+          assignedZone: res.assignedZone || null,
+          assignedZoneIds:
+            res.assignedZoneIds ||
+            res.assignedZones?.map((z) => z.id) ||
+            (res.assignedZone?.id ? [res.assignedZone.id] : []),
+          assignedZones:
+            res.assignedZones && res.assignedZones.length > 0
+              ? res.assignedZones
+              : res.assignedZone
+                ? [res.assignedZone]
+                : [],
           subscription: res.subscription || null,
           kycSummary: res.kycSummary,
           lastSyncedAt: new Date().toISOString(),
@@ -1058,13 +1079,13 @@ export const BmsProvider: React.FC<{ children: React.ReactNode }> = ({
       };
       if (res.fullName) patch.ownerName = res.fullName;
       if (res.mobileNumber) patch.ownerPhone = res.mobileNumber;
-      if (res.profilePhotoUrl) patch.ownerImageUri = res.profilePhotoUrl;
+      patch.ownerImageUri = res.profilePhotoUrl || '';
       if (res.assignedVehicle) {
         patch.vehicleName = `${res.assignedVehicle.brand} ${res.assignedVehicle.model}`.trim();
         patch.vehiclePlate = res.assignedVehicle.registrationNumber;
-        if (res.assignedVehicle.photoUrl) {
-          patch.vehicleImageUri = res.assignedVehicle.photoUrl;
-        }
+        patch.vehicleImageUri = res.assignedVehicle.photoUrl || '';
+      } else {
+        patch.vehicleImageUri = '';
       }
       if (res.assignedBattery?.bmsMacAddress) {
         patch.targetMacAddress = res.assignedBattery.bmsMacAddress;
@@ -1177,7 +1198,7 @@ export const BmsProvider: React.FC<{ children: React.ReactNode }> = ({
       isScanning,
       packetLogs,
       settings,
-      theme: settings.themeMode === 'light' ? LIGHT_COLORS : DARK_COLORS,
+      theme: LIGHT_COLORS,
       iotStats,
       simulatedFaultMask,
       startScan,

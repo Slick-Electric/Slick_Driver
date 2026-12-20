@@ -75,7 +75,7 @@ export class JbdWebBleService {
     if (!window.isSecureContext) {
       return {
         supported: false,
-        reason: 'Web Bluetooth requires https:// or http://localhost.',
+        reason: 'Web Bluetooth requires a secure HTTPS origin.',
       };
     }
     if (!getWebBluetooth()) {
