@@ -294,6 +294,13 @@ export type DriverRequestStatus =
   | 'Completed'
   | 'Rejected';
 
+export type LeaveOdoStage =
+  | 'before_required'
+  | 'before_submitted'
+  | 'after_required'
+  | 'after_submitted'
+  | 'approved_no_bill';
+
 export interface DriverRequestItem {
   id: string;
   kind: DriverRequestKind;
@@ -316,6 +323,14 @@ export interface DriverRequestItem {
   scheduledTime?: string;
   assignedAgentName?: string;
   assignedAgentPhone?: string;
+  odoStage?: LeaveOdoStage;
+  beforeOdoPhotoUrl?: string;
+  beforeOdoKm?: number;
+  beforeOdoSubmittedAt?: string;
+  afterOdoPhotoUrl?: string;
+  afterOdoKm?: number;
+  afterOdoSubmittedAt?: string;
+  deductedAmountInr?: number;
   status: DriverRequestStatus;
   adminNote?: string;
   reviewedAt?: string;

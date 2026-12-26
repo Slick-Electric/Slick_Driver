@@ -16,6 +16,7 @@ import {
 } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { DriverAvatar } from './src/components/DriverAvatar';
+import { OdoLeaveBlockerModal } from './src/components/OdoLeaveBlockerModal';
 import { CellsScreen } from './src/screens/CellsScreen';
 import { ConnectScreen } from './src/screens/ConnectScreen';
 import { DashboardScreen } from './src/screens/DashboardScreen';
@@ -403,6 +404,10 @@ const AppShell: React.FC = () => {
       edges={['top', 'bottom']}
     >
       <StatusBar style={isDark ? 'light' : 'dark'} />
+      <OdoLeaveBlockerModal
+        phone={authedPhone || settings.ownerPhone}
+        adminSyncUrl={settings.adminSyncUrl}
+      />
       {activeTab !== 'home' && activeTab !== 'fleet' && activeTab !== 'profile' && !hideChrome ? (
         <View
           style={[

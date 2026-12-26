@@ -101,6 +101,8 @@ const SCOOTER_360_ANGLES = [
   require('../../assets/scooter-360/angle-350.png'),
 ] as const;
 const DEFAULT_SCOOTER_IMAGE = SCOOTER_360_ANGLES[4];
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const CHARGING_SCOOTER_IMAGE = require('../../assets/scooter-charging-clean.png');
 
 interface VehicleScreenProps {
   onGoToConnect: () => void;
@@ -194,8 +196,8 @@ export const VehicleScreen: React.FC<VehicleScreenProps> = ({
     lastTs: null,
   });
 
-  // Preview override so user can also tap "% of charging" to toggle between Normal 360° & Charging ZX animation
-  const [previewCharging, setPreviewCharging] = useState(false);
+  // Real charging state triggers the ZX animation automatically; preview stays off by default
+  const [previewCharging] = useState(false);
   const [wavePhase, setWavePhase] = useState(0);
   const [glowPulse, setGlowPulse] = useState(0.75);
 
@@ -896,13 +898,9 @@ export const VehicleScreen: React.FC<VehicleScreenProps> = ({
               </TouchableOpacity>
             </View>
 
-            {/* Front ZX Bike Overlapping Right Edge */}
+            {/* Front ZX Bike Overlapping Right Edge (always uses the clean studio cutout for all drivers) */}
             <Image
-              source={
-                settings.vehicleImageUri
-                  ? { uri: settings.vehicleImageUri }
-                  : DEFAULT_SCOOTER_IMAGE
-              }
+              source={CHARGING_SCOOTER_IMAGE}
               style={styles.zxOverlayScooter}
               resizeMode="contain"
             />
@@ -2051,27 +2049,33 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
   zxStageWrapper: {
-    minHeight: 274,
+    minHeight: 296,
     position: 'relative',
-    justifyContent: 'flex-start',
-    paddingHorizontal: 18,
+    justifyContent: 'space-between',
+    paddingLeft: 20,
+    paddingRight: 18,
+    paddingBottom: 20,
+    overflow: 'hidden',
   },
   zxSvg: {
-    width: '100%',
-    height: 188,
+    width: '66%',
+    maxWidth: 320,
+    height: 184,
+    alignSelf: 'flex-start',
   },
   zxOverlayScooter: {
     position: 'absolute',
-    right: -4,
-    top: 10,
-    width: 214,
-    height: 262,
+    right: -190,
+    bottom: -18,
+    width: 455,
+    height: 308,
     backgroundColor: 'transparent',
+    pointerEvents: 'none',
   },
   chargeEtaBlock: {
     alignItems: 'flex-start',
-    marginTop: 14,
-    maxWidth: '58%',
+    marginTop: 10,
+    maxWidth: '52%',
     gap: 4,
     zIndex: 10,
   },

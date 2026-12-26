@@ -531,6 +531,62 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({
           <Text style={styles.requestNotes}>{item.details}</Text>
         ) : null}
 
+        {item.kind === 'leave' && item.odoStage ? (
+          <View
+            style={[
+              styles.adminNoteBox,
+              item.odoStage === 'approved_no_bill'
+                ? { backgroundColor: isDark ? '#14331D' : '#DCFCE7' }
+                : { backgroundColor: isDark ? '#382B0C' : '#FEF3C7' },
+            ]}
+          >
+            <Text style={styles.adminNoteLabel}>Odometer Verification</Text>
+            <Text style={styles.adminNoteText}>
+              {item.odoStage === 'before_required'
+                ? 'Action Required: Upload starting odometer photo'
+                : item.odoStage === 'before_submitted'
+                  ? `Waiting: Start odometer submitted (Return ODO auto-requested on ${formatShortDate(item.toDate || item.fromDate)} at 10:00 PM)`
+                  : item.odoStage === 'after_required'
+                    ? 'Action Required: Upload return odometer photo'
+                    : item.odoStage === 'after_submitted'
+                      ? 'Waiting: Both odometer photos submitted for admin approval'
+                      : `Verified & Approved${
+                          item.deductedAmountInr
+                            ? ` • ₹${Number(item.deductedAmountInr).toLocaleString('en-IN')} waived from bill`
+                            : ' • No amount charged for leave day(s)'
+                        }`}
+            </Text>
+            {(item.beforeOdoPhotoUrl || item.afterOdoPhotoUrl) ? (
+              <View style={{ flexDirection: 'row', gap: 8, marginTop: 6 }}>
+                {item.beforeOdoPhotoUrl ? (
+                  <View style={{ flex: 1 }}>
+                    <Image
+                      source={{ uri: item.beforeOdoPhotoUrl }}
+                      style={{ width: '100%', height: 76, borderRadius: 8 }}
+                      resizeMode="cover"
+                    />
+                    <Text style={[styles.requestTimestamp, { marginTop: 2 }]}>
+                      Start{item.beforeOdoKm !== undefined ? ` • ${item.beforeOdoKm} km` : ''}
+                    </Text>
+                  </View>
+                ) : null}
+                {item.afterOdoPhotoUrl ? (
+                  <View style={{ flex: 1 }}>
+                    <Image
+                      source={{ uri: item.afterOdoPhotoUrl }}
+                      style={{ width: '100%', height: 76, borderRadius: 8 }}
+                      resizeMode="cover"
+                    />
+                    <Text style={[styles.requestTimestamp, { marginTop: 2 }]}>
+                      Return{item.afterOdoKm !== undefined ? ` • ${item.afterOdoKm} km` : ''}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
+          </View>
+        ) : null}
+
         {item.adminNote ? (
           <View style={styles.adminNoteBox}>
             <Text style={styles.adminNoteLabel}>Admin Note:</Text>

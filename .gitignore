@@ -38,5 +38,6 @@ yarn-error.*
 
 # generated native folders
 /ios
-/android
 /.tools
+android/.kotlin/
+android/app/.cxx/

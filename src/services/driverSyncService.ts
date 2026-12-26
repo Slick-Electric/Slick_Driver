@@ -1319,3 +1319,82 @@ export async function submitDriverRequest(
     return null;
   }
 }
+
+export async function updateDriverRequestOdo(
+  requestId: string,
+  patch: {
+    odoStage: NonNullable<DriverRequestItem['odoStage']>;
+    beforeOdoPhotoUrl?: string;
+    beforeOdoKm?: number;
+    beforeOdoSubmittedAt?: string;
+    afterOdoPhotoUrl?: string;
+    afterOdoKm?: number;
+    afterOdoSubmittedAt?: string;
+  },
+  baseUrl?: string
+): Promise<DriverRequestItem | null> {
+  const apiBase = resolveCloudAdminBaseUrl(baseUrl);
+  if (apiBase) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 6000);
+      const res = await fetch(
+        `${apiBase}/api/driver-requests/${encodeURIComponent(requestId)}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patch),
+          signal: controller.signal,
+        }
+      );
+      clearTimeout(timer);
+      if (res.ok) {
+        return (await res.json()) as DriverRequestItem;
+      }
+    } catch {
+      // Fallback directly to Supabase below
+    }
+  }
+
+  try {
+    const existingRows = await sbRest<Array<Record<string, unknown>>>(
+      'deposit_settings?id=eq.driver_requests&select=instructions&limit=1'
+    );
+    let currentList: DriverRequestItem[] = [];
+    if (existingRows && existingRows[0]?.instructions) {
+      const parsed = JSON.parse(String(existingRows[0].instructions));
+      if (Array.isArray(parsed)) currentList = parsed;
+    }
+    const idx = currentList.findIndex((r) => r.id === requestId);
+    if (idx < 0) return null;
+    const nowIso = new Date().toISOString();
+    const updated: DriverRequestItem = {
+      ...currentList[idx],
+      ...patch,
+      updatedAt: nowIso,
+    };
+    const nextList = [...currentList];
+    nextList[idx] = updated;
+    await fetch(`${SUPABASE_URL}/rest/v1/deposit_settings`, {
+      method: 'POST',
+      headers: {
+        apikey: SUPABASE_ANON_KEY,
+        Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+        'Content-Type': 'application/json',
+        Prefer: 'resolution=merge-duplicates',
+      },
+      body: JSON.stringify({
+        id: 'driver_requests',
+        fixed_amount_inr: 0,
+        title: 'Slick Driver Service & Leave Requests',
+        upi_id: null,
+        instructions: JSON.stringify(nextList),
+        require_before_assignment: false,
+        updated_at: nowIso,
+      }),
+    });
+    return updated;
+  } catch {
+    return null;
+  }
+}
